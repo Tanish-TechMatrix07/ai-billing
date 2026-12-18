@@ -248,6 +248,26 @@ def action(s,msg):
     elif op=="remove_last":
         c.remove_last_item()
         s.status="Removed"
+    elif op=="next_scan":
+        c.occupied=False
+        c.empty_frames=0
+        c.vote_buffer.clear()
+        s.status="Ready"
+    elif op=="remove_item":
+        name=str(msg.get("name","")).strip()
+        if not name or len(name)>100:
+            return
+        before=len(c.cart)
+        c.cart=[i for i in c.cart if i["name"]!=name]
+        if len(c.cart)<before:
+            c.recent_detections=[p for p in c.recent_detections if p!=name]
+            if c.last_detected_product==name:
+                c.last_detected_product=None
+                c.last_detection_time=0
+            c.occupied=False
+            c.empty_frames=0
+            c.vote_buffer.clear()
+            s.status="Removed"
     elif op in ("quantity","manual"):
         name=str(msg.get("name","")).strip()
         item=next((i for i in c.cart if i["name"]==name),None)

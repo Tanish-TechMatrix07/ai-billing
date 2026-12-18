@@ -439,6 +439,8 @@ class CheckoutCounter:
     def clear_cart(self):
         """Clear cart"""
         self.cart = []
+        self.occupied = False
+        self.empty_frames = 0
         self.last_detected_product = None
         self.vote_buffer.clear()
         self.recent_detections.clear()
@@ -447,6 +449,8 @@ class CheckoutCounter:
         """Remove last item from cart"""
         if len(self.cart) > 0:
             removed = self.cart.pop()
+            self.occupied = False
+            self.empty_frames = 0
             # Clear recent detections for removed item to allow re-scanning
             if removed and 'name' in removed:
                 # Remove all occurrences of this product from recent detections
@@ -508,5 +512,7 @@ class CheckoutCounter:
         (self.product_ids, self.db_embeddings, self.prices, self.stocks, self.color_hists,
          self.shape_feats, self.real_diameters, self.parent_ids) = load_database()
         self.parent_groups = self._build_parent_index()
+        self.occupied = False
+        self.empty_frames = 0
         self.booster.reset()
         self.vote_buffer.clear()

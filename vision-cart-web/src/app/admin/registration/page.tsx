@@ -63,13 +63,14 @@ export default function RegistrationPage() {
           setStatus("partial");
           setMessage(data.message);
           setCaptureStep(captureStep + 1);
+          camera.current?.clear();
         } else if (data.status === "success") {
           setStatus("success");
           setMessage(`Registered: ${formData.name}`);
           setFormData({ name: "", price: "", stock: "", parentId: "" });
           setIsCylindrical(false);
           setCaptureStep(1);
-          setStreamKey((k) => k + 1);
+          camera.current?.clear();
         } else {
           setStatus("error");
           setMessage(data.error || "Registration failed.");
@@ -109,8 +110,8 @@ export default function RegistrationPage() {
           </div>
           <ProductCamera key={streamKey} ref={camera} />
           <p className="footnote">
-            Center one product with its label facing the camera. Use a plain
-            background or upload a JPEG or PNG up to 5 MB.
+            Aim at one product and tap <b>Snap photo</b> (or choose a photo),
+            then enter details below.
           </p>
         </section>
         <section className="card">
@@ -137,6 +138,7 @@ export default function RegistrationPage() {
                   Selling price (₹)
                   <input
                     type="number"
+                    inputMode="decimal"
                     required
                     min=".01"
                     step=".01"
@@ -152,6 +154,7 @@ export default function RegistrationPage() {
                   Stock units
                   <input
                     type="number"
+                    inputMode="numeric"
                     required
                     min="0"
                     max="1000000"

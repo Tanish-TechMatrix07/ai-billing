@@ -136,6 +136,8 @@ export default function BillingPage() {
     });
   const removeLast = () => sendAction("remove_last");
   const clearAll = () => sendAction("clear");
+  const nextScan = () => sendAction("next_scan");
+  const removeItem = (name: string) => sendAction("remove_item", { name });
   const scan = async (body: FormData) => {
     const res = await request("/api/detect_frame", { method: "POST", body });
     if (!res.ok) throw Error("Cannot scan");
@@ -145,6 +147,7 @@ export default function BillingPage() {
   };
 
   const count = cart.items.reduce((n, i) => n + i.quantity, 0);
+  const waitingForClear = cart.status.toLowerCase().startsWith("remove item");
   return (
     <StoreShell billing>
       <Header
@@ -172,12 +175,25 @@ export default function BillingPage() {
           <p className="notice" role="status">
             {cart.status.replace(/[^\p{L}\p{P}\p{N}\p{Z}₹]/gu, "")}
           </p>
+          {waitingForClear && (
+            <div className="nextScanWrap">
+              <button
+                type="button"
+                className="btn primary"
+                disabled={!connected}
+                onClick={nextScan}
+              >
+                <Icon name="refresh" size={18} />
+                Scan next item
+              </button>
+            </div>
+          )}
           <p className="footnote">
-            Remove the item before scanning the next one. Use quantity controls
-            for multiple units.
+            Remove the item before scanning the next one, or tap{" "}
+            <b>Scan next item</b>. Use quantity controls for multiple units.
           </p>
         </section>
-        <section className="card bill">
+        <section id="current-bill" className="card bill">
           <div className="panelHead">
             <h2>
               Current bill <span className="count">{count}</span>
@@ -235,20 +251,32 @@ export default function BillingPage() {
                   <b>{i.name}</b>
                   <p>{money(i.price)} each</p>
                 </div>
-                <div className="stepper">
+                <div className="lineActions">
+                  <div className="stepper">
+                    <button
+                      aria-label={"Decrease " + i.name}
+                      disabled={i.quantity <= 1}
+                      onClick={() => changeQty(i.name, -1)}
+                    >
+                      −
+                    </button>
+                    {i.quantity}
+                    <button
+                      aria-label={"Increase " + i.name}
+                      onClick={() => changeQty(i.name, 1)}
+                    >
+                      +
+                    </button>
+                  </div>
                   <button
-                    aria-label={"Decrease " + i.name}
-                    disabled={i.quantity <= 1}
-                    onClick={() => changeQty(i.name, -1)}
+                    type="button"
+                    className="removeItem"
+                    aria-label={"Remove " + i.name}
+                    title={"Remove " + i.name}
+                    disabled={!connected}
+                    onClick={() => removeItem(i.name)}
                   >
-                    −
-                  </button>
-                  {i.quantity}
-                  <button
-                    aria-label={"Increase " + i.name}
-                    onClick={() => changeQty(i.name, 1)}
-                  >
-                    +
+                    <Icon name="trash" size={17} />
                   </button>
                 </div>
                 <b>{money(i.price * i.quantity)}</b>
@@ -303,6 +331,7 @@ export default function BillingPage() {
               <input
                 required
                 type="number"
+                inputMode="decimal"
                 min=".01"
                 max="10000000"
                 step=".01"
@@ -337,6 +366,26 @@ export default function BillingPage() {
             setReceiptData(null);
           }}
         />
+      )}
+      {count > 0 && (
+        <div className="mobileBar" aria-label="Quick bill actions">
+          <a href="#current-bill" className="mobileSummary">
+            <span>
+              {count} {count === 1 ? "item" : "items"}
+            </span>
+            <strong>{money(cart.total)}</strong>
+          </a>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={
+              !connected || !count || loadingCustomer || !!customerError
+            }
+            onClick={handleCheckout}
+          >
+            Checkout <Icon name="arrow" size={18} />
+          </button>
+        </div>
       )}
     </StoreShell>
   );
