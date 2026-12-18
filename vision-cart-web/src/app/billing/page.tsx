@@ -1,16 +1,32 @@
 "use client";
 
-import { useEffect, useState, useRef } from "react";
-import { Header, Modal, Icon, money } from "@/components/Ui";
+import { useEffect, useRef, useState } from "react";
+import {
+  ArrowRight,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Minus,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  ShoppingCart,
+  Trash2,
+  UserCheck,
+  AlertCircle,
+  ScanLine,
+} from "lucide-react";
 import ProductCamera from "@/components/ProductCamera";
-import { api, token, request, useAccess } from "@/lib/api";
+import StoreShell from "@/components/StoreShell";
+import { Modal, ProductThumb, money } from "@/components/Ui";
 import {
   Bill,
-  Customer,
   ChooseCustomer,
+  Customer,
   Receipt,
 } from "@/components/Customers";
-import StoreShell from "@/components/StoreShell";
+import { request, triggerFeedback } from "@/lib/api";
+
 type CartItem = {
   name: string;
   price: number;
@@ -20,20 +36,127 @@ type CartItem = {
   manual?: boolean;
 };
 
+type LastScan = {
+  matched: boolean;
+  name: string;
+  price: number;
+  stock: number;
+  parent_id: string;
+  real_diameter_mm: number;
+  confidence: number;
+};
+
 type CartState = {
   items: CartItem[];
   total: number;
   status: string;
+  last_scan?: LastScan | null;
   stock_updated?: boolean;
 };
+
+function parseGuidance(rawStatus: string) {
+  const clean = rawStatus.replace(/[^\p{L}\p{P}\p{N}\p{Z}₹]/gu, "").trim();
+  const lower = clean.toLowerCase();
+  if (!clean || lower === "ready" || lower === "clear view") {
+    return {
+      tone: "neutral" as const,
+      title: "Position product inside the frame",
+      detail: "Center the packaging label in good lighting.",
+      waitingClear: false,
+    };
+  }
+  if (lower.startsWith("remove item")) {
+    return {
+      tone: "success" as const,
+      title: "Product recognized",
+      detail: "Remove item or tap Scan next to scan another.",
+      waitingClear: true,
+    };
+  }
+  if (lower.startsWith("added")) {
+    return {
+      tone: "success" as const,
+      title: "Product recognized",
+      detail: clean,
+      waitingClear: true,
+    };
+  }
+  if (lower.includes("confirming size variant")) {
+    return {
+      tone: "info" as const,
+      title: "Confirm product variant",
+      detail: clean,
+      waitingClear: false,
+    };
+  }
+  if (lower.startsWith("confirming")) {
+    return {
+      tone: "info" as const,
+      title: "Hold product steady",
+      detail: clean,
+      waitingClear: false,
+    };
+  }
+  if (lower.includes("ambiguous")) {
+    return {
+      tone: "warn" as const,
+      title: "Rotate product slightly",
+      detail: "Or confirm variant size manually in the cart.",
+      waitingClear: false,
+    };
+  }
+  if (lower.includes("no object") || lower.includes("invalid")) {
+    return {
+      tone: "warn" as const,
+      title: "Move product closer",
+      detail: "Fill the framing box with the product.",
+      waitingClear: false,
+    };
+  }
+  if (
+    lower.includes("unknown") ||
+    lower.includes("low confidence") ||
+    lower.includes("size mismatch")
+  ) {
+    return {
+      tone: "warn" as const,
+      title: "Product not registered",
+      detail: "Try rotating slightly, or add via Manual entry.",
+      waitingClear: false,
+    };
+  }
+  if (lower.includes("out of stock") || lower.includes("inventory empty")) {
+    return {
+      tone: "danger" as const,
+      title: clean,
+      detail: "Update stock or register products in Products.",
+      waitingClear: false,
+    };
+  }
+  return {
+    tone: "neutral" as const,
+    title: clean,
+    detail: "",
+    waitingClear: false,
+  };
+}
+
+function extractWeightTag(name: string, diameterMm?: number) {
+  const m = name.match(/\b(\d+(?:\.\d+)?\s?(?:g|gm|kg|ml|l|ltr|pcs|pack))\b/i);
+  if (m) return m[1];
+  if (diameterMm && diameterMm > 5) return `~${diameterMm.toFixed(0)} mm`;
+  return null;
+}
 
 export default function BillingPage() {
   const [cart, setCart] = useState<CartState>({
     items: [],
     total: 0,
-    status: "Ready to scan",
+    status: "Ready",
+    last_scan: null,
   });
   const [connected, setConnected] = useState(false);
+  const [connError, setConnError] = useState("");
   const [showManual, setShowManual] = useState(false);
   const [showReceipt, setShowReceipt] = useState(false);
   const [manualName, setManualName] = useState("");
@@ -43,6 +166,35 @@ export default function BillingPage() {
   const [choosing, setChoosing] = useState(false);
   const [loadingCustomer, setLoadingCustomer] = useState(true);
   const [customerError, setCustomerError] = useState("");
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [dragOffset, setDragOffset] = useState(0);
+  const [thumbIds, setThumbIds] = useState<Record<string, number>>({});
+  const dragStartY = useRef<number | null>(null);
+  const prevQtyRef = useRef(0);
+
+  useEffect(() => {
+    if (sessionStorage.getItem("role") !== "admin") return;
+    let active = true;
+    request("/api/products")
+      .then((r) => (r.ok ? r.json() : []))
+      .then((list: { id: number; product_id: string }[]) => {
+        if (!active) return;
+        const map: Record<string, number> = {};
+        for (const p of list) map[p.product_id] = p.id;
+        setThumbIds(map);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wsUrl = (
+    process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000"
+  ).replace(/\/$/, "");
+
   useEffect(() => {
     const id = new URLSearchParams(location.search).get("customer");
     if (!id) {
@@ -61,7 +213,7 @@ export default function BillingPage() {
       .catch(() => {
         if (active)
           setCustomerError(
-            "Could not load the customer. Choose a customer or continue as walk-in.",
+            "Could not load customer. Select again or continue as walk-in.",
           );
       })
       .finally(() => {
@@ -75,32 +227,42 @@ export default function BillingPage() {
     };
   }, []);
 
-  const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const access = useAccess();
   useEffect(() => {
-    if (!access) return;
     let active = true;
     const connect = () => {
-      const ws = new WebSocket(api.replace(/^http/, "ws") + "/ws/cart");
+      const tok = sessionStorage.getItem("token");
+      if (!tok) {
+        location.replace("/login");
+        return;
+      }
+      const ws = new WebSocket(wsUrl.replace(/^http/, "ws") + "/ws/cart");
       wsRef.current = ws;
-      ws.onopen = () => ws.send(token() || "");
+      ws.onopen = () => {
+        ws.send(tok);
+        setConnError("");
+      };
       ws.onmessage = (e) => {
-        const data = JSON.parse(e.data);
+        const data = JSON.parse(e.data) as CartState & { bill?: Bill };
         setConnected(true);
         setCart(data);
+        const totalQty = data.items.reduce((n, i) => n + i.quantity, 0);
+        prevQtyRef.current = totalQty;
         if (data.bill) {
+          triggerFeedback("checkout");
           setReceiptData(data.bill);
           setCustomer(null);
+          setSheetOpen(false);
           setShowReceipt(true);
         }
+      };
+      ws.onerror = () => {
+        if (active) setConnError("Reconnecting to billing session…");
       };
       ws.onclose = (e) => {
         if (!active) return;
         setConnected(false);
         if (e.code === 1008) location.replace("/login");
-        else reconnectTimer.current = setTimeout(connect, 3000);
+        else reconnectTimer.current = setTimeout(connect, 2500);
       };
     };
     connect();
@@ -109,16 +271,21 @@ export default function BillingPage() {
       if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
       wsRef.current?.close();
     };
-  }, [access]);
-  if (!access) return null;
+  }, [wsUrl]);
 
   const sendAction = (action: string, payload?: object) => {
-    if (wsRef.current?.readyState === WebSocket.OPEN)
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ action, ...payload }));
-    else alert("Reconnect before billing");
+    } else {
+      setConnError("Waiting for connection to store server…");
+    }
   };
+
   const changeQty = (name: string, delta: number) =>
     sendAction("quantity", { name, delta });
+
+  const removeItem = (name: string) => sendAction("remove_item", { name });
+
   const addManual = () => {
     if (!manualName.trim() || !(Number(manualPrice) > 0)) return;
     sendAction("manual", {
@@ -129,205 +296,426 @@ export default function BillingPage() {
     setManualPrice("");
     setShowManual(false);
   };
+
   const handleCheckout = () =>
     sendAction("checkout", {
       items: cart.items,
       customer_id: customer?.id ?? null,
     });
-  const removeLast = () => sendAction("remove_last");
-  const clearAll = () => sendAction("clear");
-  const nextScan = () => sendAction("next_scan");
-  const removeItem = (name: string) => sendAction("remove_item", { name });
+
   const scan = async (body: FormData) => {
     const res = await request("/api/detect_frame", { method: "POST", body });
-    if (!res.ok) throw Error("Cannot scan");
-    const state = await res.json();
+    if (res.status === 429) return cart.status;
+    if (!res.ok) throw Error("Scan unavailable");
+    const state = (await res.json()) as CartState;
+    const nextQty = state.items.reduce((n, i) => n + i.quantity, 0);
+    if (nextQty > prevQtyRef.current) {
+      triggerFeedback("scan");
+    } else if (
+      state.status.toLowerCase().includes("out of stock") ||
+      state.status.toLowerCase().includes("unknown")
+    ) {
+      // Quietly avoid spamming audio on every empty/unknown tick
+    }
+    prevQtyRef.current = nextQty;
     setCart(state);
     return state.status;
   };
 
   const count = cart.items.reduce((n, i) => n + i.quantity, 0);
-  const waitingForClear = cart.status.toLowerCase().startsWith("remove item");
+  const guidance = parseGuidance(cart.status);
+  const recognized = cart.last_scan
+    ? cart.items.find((i) => i.name === cart.last_scan?.name) || null
+    : null;
+  const activeResult = cart.last_scan;
+  const weightTag = activeResult
+    ? extractWeightTag(activeResult.name, activeResult.real_diameter_mm)
+    : null;
+
+  const onPointerDown = (e: React.PointerEvent) => {
+    dragStartY.current = e.clientY;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  };
+  const onPointerMove = (e: React.PointerEvent) => {
+    if (dragStartY.current === null) return;
+    const dy = e.clientY - dragStartY.current;
+    setDragOffset(Math.max(-120, Math.min(120, dy)));
+  };
+  const onPointerUp = () => {
+    if (dragStartY.current === null) return;
+    if (dragOffset < -36) setSheetOpen(true);
+    else if (dragOffset > 36) setSheetOpen(false);
+    else setSheetOpen((v) => !v);
+    dragStartY.current = null;
+    setDragOffset(0);
+  };
+
+  const cartPanelContent = (
+    <div className="cartBody">
+      <div className="cartCustomer">
+        <span className="customerLead">
+          <UserCheck size={17} />
+          <span>
+            <b>
+              {loadingCustomer
+                ? "Loading customer…"
+                : customer?.name || "Walk-in customer"}
+            </b>
+            {customer && <small>+{customer.phone}</small>}
+          </span>
+        </span>
+        <div className="rowGap">
+          <button
+            type="button"
+            className="btn sm"
+            disabled={loadingCustomer}
+            onClick={() => setChoosing(true)}
+          >
+            {customer ? "Change" : "Customer"}
+          </button>
+          <button
+            type="button"
+            className="btn sm"
+            disabled={!connected}
+            onClick={() => setShowManual(true)}
+          >
+            <Plus size={15} />
+            Manual
+          </button>
+        </div>
+      </div>
+
+      {customerError && (
+        <p className="alertBox" role="alert">
+          {customerError}
+        </p>
+      )}
+
+      <div className="cartItems">
+        {!count ? (
+          <div className="emptyCart">
+            <ShoppingCart size={28} />
+            <b>Cart is empty</b>
+            <p>Scan an item or tap Manual to add one.</p>
+          </div>
+        ) : (
+          cart.items.map((item) => (
+            <div key={item.name} className="cartRow">
+              <ProductThumb id={thumbIds[item.name]} alt={item.name} size={42} />
+              <div className="cartRowInfo">
+                <b>{item.name}</b>
+                <span>
+                  {money(item.price)} each
+                  {item.manual ? " · Manual" : ""}
+                </span>
+              </div>
+              <div className="stepper">
+                <button
+                  type="button"
+                  aria-label={`Decrease ${item.name}`}
+                  disabled={item.quantity <= 1 || !connected}
+                  onClick={() => changeQty(item.name, -1)}
+                >
+                  <Minus size={15} />
+                </button>
+                <span>{item.quantity}</span>
+                <button
+                  type="button"
+                  aria-label={`Increase ${item.name}`}
+                  disabled={!connected}
+                  onClick={() => changeQty(item.name, 1)}
+                >
+                  <Plus size={15} />
+                </button>
+              </div>
+              <div className="cartRowEnd">
+                <b>{money(item.price * item.quantity)}</b>
+                <button
+                  type="button"
+                  className="iconBtn dangerText"
+                  aria-label={`Remove ${item.name}`}
+                  disabled={!connected}
+                  onClick={() => removeItem(item.name)}
+                >
+                  <Trash2 size={16} />
+                </button>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+
+      <div className="cartFooter">
+        <div className="summaryLines">
+          <div className="rowBetween">
+            <span>Subtotal ({count} items)</span>
+            <span>{money(cart.total)}</span>
+          </div>
+          <div className="rowBetween mutedLine">
+            <span>Tax &amp; discounts</span>
+            <span>Included / None</span>
+          </div>
+          <div className="rowBetween grandRow">
+            <span>Grand total</span>
+            <strong>{money(cart.total)}</strong>
+          </div>
+        </div>
+
+        <div className="checkoutRow">
+          <button
+            type="button"
+            className="btn"
+            disabled={!count || !connected}
+            onClick={() => sendAction("clear")}
+          >
+            Clear
+          </button>
+          <button
+            type="button"
+            className="btn primary checkoutBtn"
+            disabled={!connected || !count || loadingCustomer || !!customerError}
+            onClick={handleCheckout}
+          >
+            <span>Checkout {money(cart.total)}</span>
+            <ArrowRight size={18} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
   return (
     <StoreShell billing>
-      <Header
-        title="Billing"
-        subtitle="Scan one item at a time and verify the bill before checkout."
-      >
-        <span className={"badge " + (connected ? "" : "low")}>
-          <i />
-          {connected ? "Connected" : "Connecting"}
-        </span>
-      </Header>
-      <div className="pair">
-        <section className="card">
-          <div className="panelHead">
-            <h2>Product scanner</h2>
-            <Icon name="camera" />
+      <div className="scanWorkbench">
+        <section className="scanPane">
+          <div className="sessionBar">
+            <div className="sessionMeta">
+              <span className="sessionTitle">
+                <ScanLine size={17} />
+                <b>Active bill</b>
+                <span className="countChip">{count}</span>
+              </span>
+              <span className={"statusPill " + (connected ? "ok" : "warn")}>
+                <i />
+                <span>{connected ? "Connected" : "Connecting…"}</span>
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={!connected}
+              onClick={() => setShowManual(true)}
+            >
+              <Plus size={15} />
+              <span>Manual</span>
+            </button>
           </div>
+
+          {connError && (
+            <div className="alertBox rowGap" role="status">
+              <AlertCircle size={16} />
+              <span>{connError}</span>
+            </div>
+          )}
+
           <ProductCamera
+            compact
+            highlightSuccess={guidance.tone === "success"}
             scan={
               connected && !showManual && !showReceipt && !choosing
                 ? scan
                 : undefined
             }
           />
-          <p className="notice" role="status">
-            {cart.status.replace(/[^\p{L}\p{P}\p{N}\p{Z}₹]/gu, "")}
-          </p>
-          {waitingForClear && (
-            <div className="nextScanWrap">
+
+          <div className={"guidanceStrip " + guidance.tone} role="status">
+            <div className="guidanceText">
+              <b>{guidance.title}</b>
+              {guidance.detail && <span>{guidance.detail}</span>}
+            </div>
+            {guidance.waitingClear && (
               <button
                 type="button"
-                className="btn primary"
+                className="btn primary sm"
                 disabled={!connected}
-                onClick={nextScan}
+                onClick={() => sendAction("next_scan")}
               >
-                <Icon name="refresh" size={18} />
-                Scan next item
-              </button>
-            </div>
-          )}
-          <p className="footnote">
-            Remove the item before scanning the next one, or tap{" "}
-            <b>Scan next item</b>. Use quantity controls for multiple units.
-          </p>
-        </section>
-        <section id="current-bill" className="card bill">
-          <div className="panelHead">
-            <h2>
-              Current bill <span className="count">{count}</span>
-            </h2>
-            <button
-              className="btn"
-              disabled={!connected}
-              onClick={() => setShowManual(true)}
-            >
-              <Icon name="plus" size={16} />
-              Manual entry
-            </button>
-          </div>
-          <div className="customerStrip">
-            <Icon name="customers" />
-            <div>
-              <b>
-                {loadingCustomer
-                  ? "Loading customer..."
-                  : customer?.name || "Walk-in customer"}
-              </b>
-              {customer && <small>+{customer.phone}</small>}
-            </div>
-            <button
-              disabled={loadingCustomer}
-              onClick={() => setChoosing(true)}
-            >
-              {customer ? "Change" : "Choose customer"}
-            </button>
-            {(customer || customerError) && (
-              <button
-                aria-label="Use walk-in customer"
-                title="Use walk-in customer"
-                onClick={() => {
-                  setCustomer(null);
-                  setCustomerError("");
-                }}
-              >
-                <Icon name="close" size={18} />
+                <RefreshCw size={15} />
+                <span>Scan next</span>
               </button>
             )}
           </div>
-          {customerError && <p role="alert">{customerError}</p>}
-          <div className="lines">
-            {!count && (
-              <div className="empty">
-                <Icon name="cart" size={36} />
-                <h3>Your bill is empty</h3>
-                <p>Scan a product or enter it manually.</p>
-              </div>
-            )}
-            {cart.items.map((i) => (
-              <div key={i.name} className="line item">
-                <div>
-                  <b>{i.name}</b>
-                  <p>{money(i.price)} each</p>
+
+          {activeResult && (
+            <div className="resultCard" aria-live="polite">
+              <ProductThumb id={thumbIds[activeResult.name]} alt={activeResult.name} size={48} />
+              <div className="resultInfo">
+                <div className="rowGap">
+                  <b>{activeResult.name}</b>
+                  <span className="badge ok">
+                    <CheckCircle2 size={12} />
+                    {Math.round(activeResult.confidence * 100)}%
+                  </span>
                 </div>
-                <div className="lineActions">
-                  <div className="stepper">
+                <span className="resultMeta">
+                  {activeResult.parent_id || "Standard"}
+                  {weightTag ? ` · ${weightTag}` : ""}
+                  {" · "}
+                  <b>{money(activeResult.price)}</b>
+                </span>
+              </div>
+              <div className="resultActions">
+                {recognized ? (
+                  <>
+                    <div className="stepper compactStepper">
+                      <button
+                        type="button"
+                        aria-label={`Decrease ${recognized.name}`}
+                        disabled={recognized.quantity <= 1 || !connected}
+                        onClick={() => changeQty(recognized.name, -1)}
+                      >
+                        <Minus size={14} />
+                      </button>
+                      <span>{recognized.quantity}</span>
+                      <button
+                        type="button"
+                        aria-label={`Increase ${recognized.name}`}
+                        disabled={!connected}
+                        onClick={() => changeQty(recognized.name, 1)}
+                      >
+                        <Plus size={14} />
+                      </button>
+                    </div>
                     <button
-                      aria-label={"Decrease " + i.name}
-                      disabled={i.quantity <= 1}
-                      onClick={() => changeQty(i.name, -1)}
+                      type="button"
+                      className="iconBtn dangerText"
+                      aria-label={`Undo ${recognized.name}`}
+                      title="Remove item"
+                      onClick={() => removeItem(recognized.name)}
                     >
-                      −
+                      <RotateCcw size={16} />
                     </button>
-                    {i.quantity}
-                    <button
-                      aria-label={"Increase " + i.name}
-                      onClick={() => changeQty(i.name, 1)}
-                    >
-                      +
-                    </button>
-                  </div>
+                  </>
+                ) : (
                   <button
                     type="button"
-                    className="removeItem"
-                    aria-label={"Remove " + i.name}
-                    title={"Remove " + i.name}
-                    disabled={!connected}
-                    onClick={() => removeItem(i.name)}
+                    className="btn sm"
+                    onClick={() => sendAction("next_scan")}
                   >
-                    <Icon name="trash" size={17} />
+                    Dismiss
                   </button>
-                </div>
-                <b>{money(i.price * i.quantity)}</b>
+                )}
               </div>
-            ))}
+            </div>
+          )}
+        </section>
+
+        {/* Desktop side cart */}
+        <aside className="card desktopCart" aria-label="Active cart">
+          <div className="panelHead">
+            <h2>
+              Active cart <span className="countChip">{count}</span>
+            </h2>
+            <strong>{money(cart.total)}</strong>
           </div>
-          <div className="fields pad">
-            <div className="row">
-              <h2>Total</h2>
+          {cartPanelContent}
+        </aside>
+      </div>
+
+      {/* Mobile draggable bottom cart sheet */}
+      {sheetOpen && (
+        <button
+          type="button"
+          className="sheetBackdrop"
+          aria-label="Collapse cart"
+          onClick={() => setSheetOpen(false)}
+        />
+      )}
+      <section
+        className={"cartSheet " + (sheetOpen ? "expanded" : "collapsed")}
+        style={
+          dragOffset
+            ? { transform: `translateY(${Math.max(0, dragOffset)}px)` }
+            : undefined
+        }
+        aria-label="Active cart sheet"
+      >
+        <div
+          className="sheetHandleBar"
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          role="button"
+          tabIndex={0}
+          aria-expanded={sheetOpen}
+          aria-label={sheetOpen ? "Collapse cart" : "Expand cart"}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") setSheetOpen((v) => !v);
+          }}
+        >
+          <span className="dragGrip" aria-hidden />
+          <div className="sheetBarRow">
+            <div className="sheetSummary">
+              <span className="sheetCount">
+                <ShoppingCart size={16} />
+                <b>
+                  {count} {count === 1 ? "item" : "items"}
+                </b>
+              </span>
               <strong>{money(cart.total)}</strong>
             </div>
-            <button
-              className="btn primary"
-              disabled={
-                !connected || !count || loadingCustomer || !!customerError
-              }
-              onClick={handleCheckout}
-            >
-              Checkout <Icon name="arrow" size={18} />
-            </button>
-            <div className="row">
-              <button disabled={!count || !connected} onClick={removeLast}>
-                Remove last
-              </button>
-              <button disabled={!count || !connected} onClick={clearAll}>
-                Clear bill
-              </button>
+            <div className="rowGap">
+              {!sheetOpen && count > 0 && (
+                <button
+                  type="button"
+                  className="btn primary sm"
+                  disabled={
+                    !connected || !count || loadingCustomer || !!customerError
+                  }
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleCheckout();
+                  }}
+                >
+                  Checkout
+                </button>
+              )}
+              <span className="sheetChevron" aria-hidden>
+                {sheetOpen ? (
+                  <ChevronDown size={20} />
+                ) : (
+                  <ChevronUp size={20} />
+                )}
+              </span>
             </div>
           </div>
-        </section>
-      </div>
+        </div>
+
+        {sheetOpen && <div className="sheetContent">{cartPanelContent}</div>}
+      </section>
+
       {showManual && (
         <Modal title="Manual entry" close={() => setShowManual(false)}>
           <form
-            className="fields"
+            className="stack"
             onSubmit={(e) => {
               e.preventDefault();
               addManual();
             }}
           >
-            <label>
-              Product name
+            <label className="field">
+              <span>Product name</span>
               <input
                 required
                 maxLength={100}
+                placeholder="e.g. Loose Sugar 1kg"
                 value={manualName}
                 onChange={(e) => setManualName(e.target.value)}
               />
             </label>
-            <label>
-              Unit price (₹)
+            <label className="field">
+              <span>Unit price (₹)</span>
               <input
                 required
                 type="number"
@@ -335,18 +723,20 @@ export default function BillingPage() {
                 min=".01"
                 max="10000000"
                 step=".01"
+                placeholder="0.00"
                 value={manualPrice}
                 onChange={(e) => setManualPrice(e.target.value)}
               />
             </label>
-            <p>
-              An exact inventory name uses its saved price. Other items won’t
-              change stock.
+            <p className="helpText">
+              Matching an inventory product name uses its saved price; custom
+              entries won&apos;t deduct stock.
             </p>
-            <button className="btn primary">Add to bill</button>
+            <button className="btn primary fullBtn">Add to bill</button>
           </form>
         </Modal>
       )}
+
       {choosing && (
         <ChooseCustomer
           close={() => setChoosing(false)}
@@ -357,6 +747,7 @@ export default function BillingPage() {
           }}
         />
       )}
+
       {showReceipt && receiptData && (
         <Receipt
           fresh
@@ -366,26 +757,6 @@ export default function BillingPage() {
             setReceiptData(null);
           }}
         />
-      )}
-      {count > 0 && (
-        <div className="mobileBar" aria-label="Quick bill actions">
-          <a href="#current-bill" className="mobileSummary">
-            <span>
-              {count} {count === 1 ? "item" : "items"}
-            </span>
-            <strong>{money(cart.total)}</strong>
-          </a>
-          <button
-            type="button"
-            className="btn primary"
-            disabled={
-              !connected || !count || loadingCustomer || !!customerError
-            }
-            onClick={handleCheckout}
-          >
-            Checkout <Icon name="arrow" size={18} />
-          </button>
-        </div>
       )}
     </StoreShell>
   );

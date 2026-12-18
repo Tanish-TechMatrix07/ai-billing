@@ -1,15 +1,40 @@
 "use client";
-import { useState } from "react";
+
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Brand, Icon } from "@/components/Ui";
+import {
+  ArrowRight,
+  Eye,
+  EyeOff,
+  ShieldCheck,
+  ShoppingBag,
+  WifiOff,
+} from "lucide-react";
+import { Brand } from "@/components/Ui";
 import { api } from "@/lib/api";
 
 export default function Login() {
   const router = useRouter();
-  const [role, setRole] = useState("admin"),
-    [show, setShow] = useState(false),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
+  const [role, setRole] = useState<"admin" | "staff">("admin");
+  const [show, setShow] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [serverOk, setServerOk] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch(api + "/ready", { signal: AbortSignal.timeout(4500) })
+      .then((r) => {
+        if (active) setServerOk(r.ok);
+      })
+      .catch(() => {
+        if (active) setServerOk(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   async function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setBusy(true);
@@ -24,8 +49,8 @@ export default function Login() {
       if (!res.ok) {
         setError(
           res.status === 429
-            ? "Too many attempts. Wait a minute."
-            : "Check your role and password.",
+            ? "Too many login attempts. Wait a minute and try again."
+            : "Incorrect password for the selected role.",
         );
         setBusy(false);
         return;
@@ -34,61 +59,104 @@ export default function Login() {
       sessionStorage.setItem("role", role);
       router.replace(role === "admin" ? "/admin" : "/billing");
     } catch {
-      setError("Cannot reach the store server.");
+      setError(
+        "Cannot reach the store server. Confirm the backend is online.",
+      );
       setBusy(false);
     }
   }
+
   return (
-    <main className="login">
-      <Brand />
-      <form onSubmit={submit} className="card fields">
-        <div>
-          <h1>Sign in</h1>
-          <p>Choose your role to access the store.</p>
+    <main className="loginShell">
+      <div className="loginWrap">
+        <div className="loginBrand">
+          <Brand />
+          <span
+            className={
+              "statusPill " +
+              (serverOk === null ? "warn" : serverOk ? "ok" : "danger")
+            }
+          >
+            {serverOk === false ? <WifiOff size={13} /> : <i />}
+            <span>
+              {serverOk === null
+                ? "Checking server…"
+                : serverOk
+                  ? "Store online"
+                  : "Server offline"}
+            </span>
+          </span>
         </div>
-        <div className="roles">
-          {["admin", "staff"].map((r) => (
+
+        <form onSubmit={submit} className="card loginCard">
+          <div>
+            <h1>Sign in to POS</h1>
+            <p className="subText">
+              Select your counter role to open billing and inventory.
+            </p>
+          </div>
+
+          <div className="roleSwitch" role="group" aria-label="Role">
             <button
               type="button"
-              key={r}
               disabled={busy}
-              aria-pressed={role === r}
+              aria-pressed={role === "admin"}
               onClick={() => {
-                setRole(r);
+                setRole("admin");
                 setError("");
               }}
             >
-              <Icon name={r === "admin" ? "user" : "cart"} />
-              {r === "admin" ? "Admin" : "Staff"}
+              <ShieldCheck size={17} />
+              Admin
             </button>
-          ))}
-        </div>
-        <label>
-          Password
-          <span className="password">
-            <input
-              type={show ? "text" : "password"}
-              required
-              autoComplete="current-password"
-              name="password"
-              placeholder="Enter your password"
-            />
             <button
               type="button"
-              aria-label={show ? "Hide password" : "Show password"}
-              aria-pressed={show}
-              onClick={() => setShow(!show)}
+              disabled={busy}
+              aria-pressed={role === "staff"}
+              onClick={() => {
+                setRole("staff");
+                setError("");
+              }}
             >
-              <Icon name="eye" />
+              <ShoppingBag size={17} />
+              Cashier / Staff
             </button>
-          </span>
-        </label>
-        {error && <p role="alert">{error}</p>}
-        <button type="submit" className="btn primary" disabled={busy}>
-          {busy ? "Signing in…" : "Sign in"}
-          <Icon name="arrow" size={18} />
-        </button>
-      </form>
+          </div>
+
+          <label className="field">
+            <span>Password</span>
+            <span className="passwordWrap">
+              <input
+                type={show ? "text" : "password"}
+                required
+                autoComplete="current-password"
+                name="password"
+                placeholder="Enter role password"
+              />
+              <button
+                type="button"
+                className="iconBtn"
+                aria-label={show ? "Hide password" : "Show password"}
+                aria-pressed={show}
+                onClick={() => setShow(!show)}
+              >
+                {show ? <EyeOff size={18} /> : <Eye size={18} />}
+              </button>
+            </span>
+          </label>
+
+          {error && (
+            <p className="alertBox" role="alert">
+              {error}
+            </p>
+          )}
+
+          <button type="submit" className="btn primary fullBtn" disabled={busy}>
+            <span>{busy ? "Signing in…" : "Open POS"}</span>
+            <ArrowRight size={18} />
+          </button>
+        </form>
+      </div>
     </main>
   );
 }

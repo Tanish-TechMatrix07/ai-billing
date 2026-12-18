@@ -10,7 +10,8 @@ from dataclasses import dataclass, field
 from typing import Literal
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, UploadFile, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+import numpy as np
 from pydantic import BaseModel, Field
 import cv2
 from catalog import check_profile, connect, decode, register
@@ -38,9 +39,10 @@ class Session:
     angles: list = field(default_factory=list)
     product: str = ""
     status: str = "Ready"
+    last_scan: dict | None = None
 
     def state(self):
-        return dict(items=self.counter.cart,total=round(self.counter.get_cart_total(),2),status=self.status)
+        return dict(items=self.counter.cart,total=round(self.counter.get_cart_total(),2),status=self.status,last_scan=self.last_scan)
 
 
 sessions = {}
@@ -139,7 +141,44 @@ async def status(req: Request):
 @app.get("/api/products")
 def products():
     with connect() as db:
-        return [dict(r) for r in db.execute("SELECT id,product_id,price,stock,created_at FROM products")]
+        return [dict(r) for r in db.execute("""
+            SELECT p.id, p.product_id, p.price, p.stock, p.created_at,
+                   p.parent_id, p.real_diameter_mm, p.profile,
+                   COUNT(ph.angle) AS photo_count
+            FROM products p
+            LEFT JOIN photos ph ON ph.product = p.id
+            GROUP BY p.id
+            ORDER BY p.id
+        """)]
+
+
+@app.get("/api/products/{key}/photo")
+def product_photo(key: int):
+    with connect() as db:
+        row = db.execute("SELECT image FROM photos WHERE product=? ORDER BY angle LIMIT 1", (key,)).fetchone()
+        if not row:
+            raise HTTPException(404)
+        raw = bytes(row[0])
+        media = "image/png" if raw.startswith(b"\x89PNG") else "image/jpeg"
+        return Response(raw, media_type=media)
+
+
+@app.get("/api/bills")
+def bills():
+    with connect() as db:
+        return [dict(r) for r in db.execute("""
+            SELECT b.id, b.customer_id, c.name AS customer_name, c.phone AS customer_phone,
+                   b.total_paise / 100.0 AS total,
+                   COALESCE(SUM(s.quantity), 0) AS units,
+                   COUNT(s.id) AS line_count,
+                   b.created_at
+            FROM bills b
+            LEFT JOIN customers c ON c.id = b.customer_id
+            LEFT JOIN sales s ON s.bill_id = b.id
+            GROUP BY b.id
+            ORDER BY b.id DESC
+            LIMIT 200
+        """)]
 
 
 @app.get("/api/sales")
@@ -156,16 +195,60 @@ def reload_all():
 class Edit(BaseModel):
     price: float = Field(gt=0,le=10000000,multiple_of=0.01)
     stock: int = Field(ge=0,le=1000000)
+    product_id: str | None = Field(default=None,min_length=1,max_length=100)
+    parent_id: str | None = Field(default=None,max_length=80)
 
 
 @app.put("/api/products/{key}")
 async def edit(key:int, data:Edit):
     async with lock:
-        with connect() as db:
-            if not db.execute("UPDATE products SET price=?,stock=? WHERE id=?",(data.price,data.stock,key)).rowcount:
-                raise HTTPException(404)
+        try:
+            with connect() as db:
+                if data.product_id is not None or data.parent_id is not None:
+                    row = db.execute("SELECT product_id, parent_id FROM products WHERE id=?", (key,)).fetchone()
+                    if not row:
+                        raise HTTPException(404)
+                    next_name = data.product_id.strip() if data.product_id is not None else row["product_id"]
+                    if not next_name or not next_name.isprintable():
+                        raise HTTPException(422)
+                    next_parent = (data.parent_id.strip() or None) if data.parent_id is not None else row["parent_id"]
+                    db.execute("UPDATE products SET product_id=?,parent_id=?,price=?,stock=? WHERE id=?",
+                               (next_name, next_parent, data.price, data.stock, key))
+                else:
+                    if not db.execute("UPDATE products SET price=?,stock=? WHERE id=?",(data.price,data.stock,key)).rowcount:
+                        raise HTTPException(404)
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "Product name already exists")
         reload_all()
     return {"success":True}
+
+
+@app.post("/api/products/{key}/photo_frame")
+async def add_product_photo(req:Request, key:int, file:UploadFile):
+    s = req.state.session
+    async with lock:
+        try:
+            frame = await asyncio.to_thread(read_image, file)
+            features = await asyncio.to_thread(s.counter.features, frame)
+            raw_png = cv2.imencode(".png", frame)[1].tobytes()
+            with connect() as db:
+                row = db.execute("SELECT embedding FROM products WHERE id=?", (key,)).fetchone()
+                if not row:
+                    raise HTTPException(404)
+                stats = db.execute("SELECT COUNT(*), COALESCE(MAX(angle), -1) FROM photos WHERE product=?", (key,)).fetchone()
+                count, max_angle = int(stats[0]), int(stats[1])
+                new_emb = np.asarray(features[0], dtype=np.float32)
+                if count > 0 and row["embedding"]:
+                    old_emb = np.frombuffer(row["embedding"], dtype=np.float32)
+                    merged = ((old_emb * count) + new_emb) / (count + 1)
+                else:
+                    merged = new_emb
+                db.execute("INSERT INTO photos VALUES(?,?,?)", (key, max_angle + 1, raw_png))
+                db.execute("UPDATE products SET embedding=? WHERE id=?", (merged.astype("float32").tobytes(), key))
+            reload_all()
+            return {"status": "success", "photo_count": count + 1}
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, 409)
 
 
 @app.delete("/api/products/{key}")
@@ -225,7 +308,20 @@ async def detect_frame(req:Request,file:UploadFile):
         raise HTTPException(429)
     async with lock:
         frame=await asyncio.to_thread(read_image,file)
-        _,_,_,s.status=await asyncio.to_thread(s.counter.detect_and_add_to_cart,frame)
+        added,product_name,score,s.status=await asyncio.to_thread(s.counter.detect_and_add_to_cart,frame)
+        if product_name and product_name in s.counter.product_ids:
+            idx = s.counter.product_ids.index(product_name)
+            s.last_scan = {
+                "matched": bool(added),
+                "name": product_name,
+                "price": float(s.counter.prices[idx]),
+                "stock": int(s.counter.stocks[idx]),
+                "parent_id": s.counter.parent_ids[idx] or "",
+                "real_diameter_mm": float(s.counter.real_diameters[idx] or 0.0),
+                "confidence": round(float(score or 0.0), 4),
+            }
+        elif not s.counter.occupied:
+            s.last_scan = None
         return s.state()
 
 

@@ -1,121 +1,180 @@
 "use client";
-import { useState } from "react";
-import { SavedBill, billNumber } from "@/components/Customers";
-import { Header, Icon, Sale, Metrics, money, useRows } from "@/components/Ui";
 
-export default function Sales() {
-  const { rows, status, load } = useRows<Sale>("sales");
-  const [bill, setBill] = useState<number | null>(null);
-  const totals = new Map<string, number>();
-  rows.forEach((s) =>
-    totals.set(s.product_id, (totals.get(s.product_id) || 0) + s.total_amount),
-  );
+import { useState } from "react";
+import {
+  ChevronRight,
+  ReceiptText,
+  RefreshCw,
+  Search,
+} from "lucide-react";
+import { SavedBill, billNumber, dateTime } from "@/components/Customers";
+import {
+  BillSummary,
+  ErrorBanner,
+  Header,
+  SkeletonList,
+  money,
+  useRows,
+} from "@/components/Ui";
+
+function parseUtc(utc: string) {
+  return new Date(utc.endsWith("Z") ? utc : utc.replace(" ", "T") + "Z");
+}
+
+export default function BillsHistory() {
+  const { rows, loading, status, load } = useRows<BillSummary>("bills");
+  const [query, setQuery] = useState("");
+  const [range, setRange] = useState<"all" | "today" | "week">("all");
+  const [datePick, setDatePick] = useState("");
+  const [openBill, setOpenBill] = useState<number | null>(null);
+
+  const now = new Date();
+  const filtered = rows.filter((b) => {
+    const d = parseUtc(b.created_at);
+    if (datePick) {
+      const localDay = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      if (localDay !== datePick) return false;
+    } else if (range === "today") {
+      if (
+        d.getFullYear() !== now.getFullYear() ||
+        d.getMonth() !== now.getMonth() ||
+        d.getDate() !== now.getDate()
+      ) {
+        return false;
+      }
+    } else if (range === "week") {
+      if (now.getTime() - d.getTime() > 7 * 86400 * 1000) return false;
+    }
+
+    const q = query.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      billNumber(b.id).toLowerCase().includes(q) ||
+      String(b.id).includes(q) ||
+      (b.customer_name || "walk-in").toLowerCase().includes(q) ||
+      (b.customer_phone || "").includes(q)
+    );
+  });
+
+  const revenue = filtered.reduce((s, b) => s + b.total, 0);
+  const units = filtered.reduce((s, b) => s + b.units, 0);
+
   return (
     <>
-      <Header title="Sales history" subtitle="Your latest 100 sales entries.">
-        <button onClick={load} className="btn">
-          <Icon name="refresh" size={17} />
-          Refresh
+      <Header
+        title="Bills"
+        subtitle="Transaction history, receipts, and WhatsApp sharing."
+      >
+        <button type="button" className="btn" onClick={load}>
+          <RefreshCw size={16} />
+          <span>Refresh</span>
         </button>
       </Header>
-      <Metrics
-        items={[
-          [
-            "money",
-            "Revenue",
-            status ? "—" : money(rows.reduce((n, s) => n + s.total_amount, 0)),
-          ],
-          [
-            "layers",
-            "Units sold",
-            status ? "—" : rows.reduce((n, s) => n + s.quantity, 0),
-          ],
-          ["history", "Sales entries", status ? "—" : rows.length],
-        ]}
-      />
-      {status ? (
-        <p>{status}</p>
-      ) : (
-        <div className="split">
-          <section className="card">
-            <div className="panelHead">
-              <h2>Recent sales</h2>
-            </div>
-            {rows.length ? (
-              <div className="scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Customer / bill</th>
-                      <th>Product</th>
-                      <th>Date and time</th>
-                      <th>Qty</th>
-                      <th>Unit price</th>
-                      <th>Total</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rows.map((s) => (
-                      <tr key={s.id}>
-                        <td>
-                          {s.customer_name ||
-                            (s.bill_id ? "Walk-in" : "Legacy sale")}
-                          {s.bill_id && (
-                            <small>
-                              <button onClick={() => setBill(s.bill_id)}>
-                                {billNumber(s.bill_id)}
-                              </button>
-                            </small>
-                          )}
-                        </td>
-                        <td>{s.product_id}</td>
-                        <td>
-                          {new Date(
-                            s.sold_at.replace(" ", "T") + "Z",
-                          ).toLocaleString("en-IN", {
-                            dateStyle: "medium",
-                            timeStyle: "short",
-                          })}
-                        </td>
-                        <td>{s.quantity}</td>
-                        <td>{money(s.price_per_unit)}</td>
-                        <td>{money(s.total_amount)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <div className="empty">
-                <Icon name="history" size={36} />
-                <h3>No sales yet</h3>
-                <p>Completed sales will appear here.</p>
-              </div>
-            )}
-          </section>
-          <section className="card">
-            <div className="panelHead">
-              <h2>Top products by revenue</h2>
-            </div>
-            {rows.length ? (
-              [...totals]
-                .sort((a, b) => b[1] - a[1])
-                .slice(0, 5)
-                .map(([name, sum]) => (
-                  <div key={name} className="item row">
-                    <b>{name}</b>
-                    {money(sum)}
-                  </div>
-                ))
-            ) : (
-              <div className="empty">
-                <p>No sales to rank yet.</p>
-              </div>
-            )}
-          </section>
+
+      <div className="summaryStrip">
+        <div className="card miniStat">
+          <span>Bills</span>
+          <strong>{loading ? "—" : filtered.length}</strong>
         </div>
-      )}
-      {bill && <SavedBill id={bill} close={() => setBill(null)} />}
+        <div className="card miniStat">
+          <span>Items sold</span>
+          <strong>{loading ? "—" : units}</strong>
+        </div>
+        <div className="card miniStat">
+          <span>Total value</span>
+          <strong>{loading ? "—" : money(revenue)}</strong>
+        </div>
+      </div>
+
+      <section className="card">
+        <div className="filterBar">
+          <div className="searchField">
+            <Search size={16} />
+            <input
+              aria-label="Search bills"
+              placeholder="Bill #, customer, or phone…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
+          <div className="chipRow">
+            {(
+              [
+                ["all", "All"],
+                ["today", "Today"],
+                ["week", "Last 7 days"],
+              ] as const
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                className={
+                  "chipBtn " + (!datePick && range === k ? "active" : "")
+                }
+                onClick={() => {
+                  setDatePick("");
+                  setRange(k);
+                }}
+              >
+                {label}
+              </button>
+            ))}
+            <input
+              type="date"
+              aria-label="Filter by date"
+              className="dateInput"
+              value={datePick}
+              onChange={(e) => setDatePick(e.target.value)}
+            />
+          </div>
+        </div>
+
+        {status ? (
+          <ErrorBanner message={status} onRetry={load} />
+        ) : loading ? (
+          <div className="sectionPad">
+            <SkeletonList count={5} />
+          </div>
+        ) : filtered.length ? (
+          <div className="listGroup">
+            {filtered.map((b) => (
+              <button
+                type="button"
+                key={b.id}
+                className="listRowBtn"
+                onClick={() => setOpenBill(b.id)}
+              >
+                <div className="listMain">
+                  <div className="rowGap">
+                    <b>{billNumber(b.id)}</b>
+                    <span className="badge ok">Paid</span>
+                  </div>
+                  <small>
+                    {b.customer_name || "Walk-in customer"} ·{" "}
+                    {dateTime(b.created_at)} · {b.units} items
+                  </small>
+                </div>
+                <div className="listEndRow">
+                  <b>{money(b.total)}</b>
+                  <ChevronRight size={17} />
+                </div>
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div className="emptyState">
+            <ReceiptText size={28} />
+            <b>No bills match this filter</b>
+            <p className="helpText">
+              {rows.length
+                ? "Try clearing the search or date filter."
+                : "Completed checkouts from Scan & Bill will appear here."}
+            </p>
+          </div>
+        )}
+      </section>
+
+      {openBill && <SavedBill id={openBill} close={() => setOpenBill(null)} />}
     </>
   );
 }
