@@ -63,7 +63,7 @@ def top_k_matching(query_emb, database_embeddings, product_ids, k=3, threshold=0
     Returns best match if top-K has consensus
     Threshold lowered to 0.70 for cylindrical objects (bottles)
     """
-    from sklearn.metrics.pairwise import cosine_similarity
+    from utils.embedding_fusion import cosine_similarity
     
     if len(database_embeddings) == 0:
         return None, 0.0, False, []

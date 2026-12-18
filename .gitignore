@@ -42,3 +42,19 @@ Thumbs.db
 # IDE
 .vscode/
 *.swp
+
+weights/
+*.db*
+*.sqlite*
+*.safetensors
+*.log
+.env.*
+!.env.example
+runtime/
+database/images/
+data/registered_products/
+runs/
+
+/oracle/*.tar.gz
+/oracle/*.key
+/oracle/private.env

@@ -1,13 +1,10 @@
-# Ignore Python backend files (deploy separately)
-../*.py
-../models/
-../utils/
-../database/
-../data/
-../*.pt
-../requirements*.txt
-../Dockerfile
-../app.py
-../config.py
-../venv/
-../__pycache__/
+.env*
+**/*.py
+**/*.pt
+**/*.pth
+**/*.onnx
+**/*.db*
+**/*.sqlite*
+**/.venv/
+**/weights/
+lint_output.*

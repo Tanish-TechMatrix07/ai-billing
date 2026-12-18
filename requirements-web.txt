@@ -1,0 +1,18 @@
+# Web API only. Install CPU torch wheels first on Linux.
+torch==2.10.0
+torchvision==0.25.0
+fastapi==0.168.3
+uvicorn[standard]==0.58.0
+websockets==17.4
+python-multipart==0.0.36
+python-dotenv==1.2.4
+pydantic==2.14.4
+numpy==2.5.5
+opencv-python==5.1.0.95
+pillow==13.0.0
+psutil==7.2.2
+requests==2.34.2
+ultralytics==8.4.246
+scipy==1.18.1
+pyyaml==6.0.5
+clip @ git+https://github.com/openai/CLIP.git@d05afc436d78f1c48dc0dbf8e5980a9d471f35f6

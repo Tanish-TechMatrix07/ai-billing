@@ -11,7 +11,8 @@ import cv2
 import torch
 import numpy as np
 from PIL import Image
-from ultralytics import YOLO
+from models.yolo.yolo_loader import model as detector
+from runtime_config import device
 from torchvision import transforms
 import time
 import json
@@ -32,16 +33,16 @@ from utils.coin_size_estimator import (
     detect_coin, pixels_per_mm, estimate_product_real_diameter_mm,
     real_size_gate, draw_coin_overlay
 )
-from sklearn.metrics.pairwise import cosine_similarity
+from utils.embedding_fusion import cosine_similarity
 
 class CheckoutCounter:
     def __init__(self):
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = device
         print(f"🔧 Device: {self.device.upper()}")
         
         # Load models
         print("📦 Loading AI models...")
-        self.yolo_model = YOLO("yolo11x-seg.pt")
+        self.yolo_model = detector
         
         # Load database
         self.product_ids, self.db_embeddings, self.prices, self.stocks, \
@@ -63,6 +64,8 @@ class CheckoutCounter:
         ])
         
         # Cart and detection tracking
+        self.occupied = False
+        self.empty_frames = 0
         self.cart = []
         self.last_detected_product = None
         self.last_detection_time = 0
@@ -168,7 +171,7 @@ class CheckoutCounter:
         top_scores = all_sims[top_indices]
         
         # Check if best match is even reasonable
-        if top_scores[0] < 0.55:
+        if top_scores[0] < 0.85:
             return None, top_scores[0], "Unknown product (low similarity)"
         
         # Step 2: Group candidates by parent
@@ -220,7 +223,7 @@ class CheckoutCounter:
                     s_sim = shape_similarity(query_shape, self.shape_feats[idx])
                     score += s_sim * 0.03
                 
-                score = min(score, 1.0)
+                score = float(score)
                 
                 if score > best_score:
                     best_score = score
@@ -244,85 +247,102 @@ class CheckoutCounter:
                     s_sim = shape_similarity(query_shape, self.shape_feats[idx])
                     score += s_sim * 0.03
                 
-                score = min(score, 1.0)
+                score = float(score)
                 
                 if score > best_score:
                     best_score = score
                     best_idx = idx
                     best_message = "Matched (no size variants)"
         
+        # Do not let feature bonuses or nearest-size fallback override ambiguous evidence.
+        if best_idx is None or all_sims[best_idx] < 0.85 or best_idx != top_indices[0]:
+            return None, best_score, "Unknown or size mismatch"
+        if len(top_scores)>1 and top_scores[0]-top_scores[1] < 0.015:
+            return None, best_score, "Ambiguous packaging - check size manually"
         # Final threshold check
         if best_idx is not None and best_score >= 0.60:
-            return best_idx, best_score, best_message
+            return best_idx, min(1.0,float(all_sims[best_idx])), best_message
         else:
             return None, best_score, best_message if best_message else "Low confidence match"
     
-    def detect_and_add_to_cart(self, frame):
-        """
-        Detect product in frame and add to cart if valid
-        Returns: (detected, product_name, confidence, message)
-        """
-        try:
-            # Run YOLO detection
-            results = self.yolo_model(frame, conf=0.10, verbose=False)
+    def features(self, frame):
+        # Run YOLO detection
+        results = self.yolo_model(frame, conf=0.10, verbose=False)
 
-            # Skip person class (0) — pick largest non-person masked object
-            SKIP_CLASSES = {0}
-            best_idx = None
-            best_area = -1
-            if results[0].masks is not None:
-                boxes = results[0].boxes
-                for i in range(len(results[0].masks)):
-                    cls = int(boxes.cls[i]) if boxes is not None else -1
-                    if cls in SKIP_CLASSES:
-                        continue
-                    m = results[0].masks.data[i].cpu().numpy()
-                    area = m.sum()
-                    if area > best_area:
-                        best_area = area
-                        best_idx = i
+        # Skip person class (0) — pick largest non-person masked object
+        SKIP_CLASSES = {0}
+        best_idx = None
+        best_area = -1
+        if results[0].masks is not None:
+            boxes = results[0].boxes
+            for i in range(len(results[0].masks)):
+                cls = int(boxes.cls[i]) if boxes is not None else -1
+                if cls in SKIP_CLASSES:
+                    continue
+                m = results[0].masks.data[i].cpu().numpy()
+                area = m.sum()
+                if area > best_area:
+                    best_area = area
+                    best_idx = i
 
-            if best_idx is not None:
-                mask = results[0].masks.data[best_idx].cpu().numpy()
-                mask = cv2.resize(mask, (frame.shape[1], frame.shape[0]))
-                clean_img, binary_mask = apply_segmentation_mask(frame, mask)
-                final_crop = crop_to_mask(clean_img, mask)
-            else:
-                final_crop, binary_mask = fallback_crop_no_yolo(frame)
-                if final_crop is None or final_crop.size == 0:
-                    return False, None, 0, "No object detected"
-            
+        if best_idx is not None:
+            mask = results[0].masks.data[best_idx].cpu().numpy()
+            mask = cv2.resize(mask, (frame.shape[1], frame.shape[0]))
+            clean_img, binary_mask = apply_segmentation_mask(frame, mask)
+            final_crop = crop_to_mask(clean_img, mask)
+        else:
+            final_crop, binary_mask = fallback_crop_no_yolo(frame)
             if final_crop is None or final_crop.size == 0:
-                return False, None, 0, "Invalid crop"
-            
-            # Validation
-            if best_idx is not None:
-                is_valid, reason = validate_detection(results, frame, final_crop, binary_mask)
-                if not is_valid:
-                    return False, None, 0, f"Invalid: {reason}"
-            
-            # Extract features
-            final_crop = self.booster.brightness_normalize(final_crop)
-            pil_crop = Image.fromarray(cv2.cvtColor(final_crop, cv2.COLOR_BGR2RGB))
+                raise ValueError("No object detected")
 
-            clip_emb = get_clip_embedding(pil_crop, clip_loader.model, clip_loader.preprocess, self.device)
-            dino_tensor = self.dino_transform(pil_crop).unsqueeze(0)
-            dino_emb = get_dino_embedding(dino_tensor, dino_loader.dino, self.device)
-            query_emb = fuse_embeddings(clip_emb, dino_emb)
-            query_emb = self.booster.embedding_smoothing(query_emb)
-            
-            query_color = extract_color_histogram(final_crop)
-            query_shape = extract_shape_features(final_crop, binary_mask)
-            
-            # Coin detection
-            coin = detect_coin(frame)
-            coin_present = coin is not None
-            query_diameter_mm = 0.0
-            
-            if coin_present:
-                ppm = pixels_per_mm(coin[2])
-                query_diameter_mm = estimate_product_real_diameter_mm(binary_mask, ppm)
-            
+        if final_crop is None or final_crop.size == 0:
+            raise ValueError("Invalid crop")
+
+        # Validation
+        if best_idx is not None:
+            is_valid, reason = validate_detection(results, frame, final_crop, binary_mask)
+            if not is_valid:
+                raise ValueError(f"Invalid: {reason}")
+
+        # Extract features
+        final_crop = self.booster.brightness_normalize(final_crop)
+        pil_crop = Image.fromarray(cv2.cvtColor(final_crop, cv2.COLOR_BGR2RGB))
+
+        clip_emb = get_clip_embedding(pil_crop, clip_loader.model, clip_loader.preprocess, self.device)
+        dino_tensor = self.dino_transform(pil_crop).unsqueeze(0)
+        dino_emb = get_dino_embedding(dino_tensor, dino_loader.dino, self.device)
+        query_emb = fuse_embeddings(clip_emb, dino_emb)
+        query_emb = query_emb.astype(np.float32)
+
+        query_color = extract_color_histogram(final_crop)
+        query_shape = extract_shape_features(final_crop, binary_mask)
+
+        # Coin detection
+        coin = detect_coin(frame)
+        coin_present = coin is not None
+        query_diameter_mm = 0.0
+
+        if coin_present:
+            ppm = pixels_per_mm(coin[2])
+            query_diameter_mm = estimate_product_real_diameter_mm(binary_mask, ppm)
+
+        return query_emb, query_shape, query_color, query_diameter_mm, coin_present
+
+    def detect_and_add_to_cart(self, frame):
+        try:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            if gray.std() < 10 or cv2.Canny(gray, 60, 150).mean() < 0.25:
+                self.empty_frames += 1
+                self.vote_buffer.clear()
+                if self.empty_frames >= 2:
+                    self.occupied = False
+                return False, None, 0, "Clear view" if not self.occupied else "Remove item"
+            self.empty_frames = 0
+            if self.occupied:
+                return False, None, 0, "Remove item before next scan"
+            if not self.product_ids:
+                return False, None, 0, "Inventory empty"
+            query_emb, query_shape, query_color, query_diameter_mm, coin_present = self.features(frame)
             # HIERARCHICAL MATCHING (the ultimate solution!)
             idx, score, message = self._hierarchical_matching(
                 query_emb, query_shape, query_color, query_diameter_mm, coin_present
@@ -360,39 +380,17 @@ class CheckoutCounter:
                     return False, product_name, score, f"Confirming... ({self.vote_buffer['count']}/{vote_required})"
 
             # Oscillation check - prevent rapid re-detection
-            self.recent_detections.append(product_name)
-            if len(self.recent_detections) > 10:
-                self.recent_detections.pop(0)
-            
-            # Relaxed: 4+ times in last 6 frames (was 3+ in 5)
-            # Allows legitimate re-scans after item removal
-            recent_count = self.recent_detections[-6:].count(product_name)
-            if recent_count >= 4:
-                self.vote_buffer.clear()
-                return False, product_name, score, "⚠️ Already detected recently - Remove item"
-            
             self.vote_buffer.clear()
-            
-            # Get product info
             price = self.prices[idx]
             stock = self.stocks[idx]
-            
-            # Check stock
-            if stock <= 0:
+            existing = next((i for i in self.cart if i["name"] == product_name), None)
+            if stock <= (existing["quantity"] if existing else 0):
                 return False, product_name, score, "OUT OF STOCK"
-            
-            # Adaptive cooldown check
-            cooldown = self.cooldown_seconds_default if has_siblings else self.cooldown_seconds_unique
+            self.occupied = True
+            if existing:
+                existing["quantity"] += 1
+                return True, product_name, score, f"Added {product_name}"
             current_time = time.time()
-            if (product_name == self.last_detected_product and 
-                current_time - self.last_detection_time < cooldown):
-                return False, product_name, score, "⏳ Cooldown active - Remove item"
-            
-            # Check if already in cart
-            for item in self.cart:
-                if item['name'] == product_name:
-                    return False, product_name, score, f"⚠️ {product_name} already in cart"
-            
             # Add to cart
             self.cart.append({
                 'name': product_name,
@@ -425,10 +423,14 @@ class CheckoutCounter:
             speed_info = " ⚡" if not has_siblings else ""  # Lightning bolt for instant detection
             return True, product_name, score, f"Added to cart{speed_info}{size_info}{warning}"
         
+        except ValueError as e:
+            self.vote_buffer.clear()
+            return False, None, 0, str(e)
         except Exception as e:
             import traceback
             traceback.print_exc()
-            return False, None, 0, f"Error: {str(e)}"
+            self.vote_buffer.clear()
+            return False, None, 0, "Inference failed. Check server log"
     
     def get_cart_total(self):
         """Calculate cart total"""
@@ -456,45 +458,55 @@ class CheckoutCounter:
             return removed
         return None
     
-    def checkout(self):
+    def checkout(self, customer_id=None):
         """Complete checkout and update inventory"""
         import sqlite3
         
         if len(self.cart) == 0:
             return False, "Cart is empty"
         
+        from runtime_config import DB
+        from contextlib import closing
         try:
-            conn = sqlite3.connect("database/visioncart.db")
-            cursor = conn.cursor()
-            
-            for item in self.cart:
-                qty = item.get('quantity', 1)
-                cursor.execute("""
-                    UPDATE products 
-                    SET stock = stock - ? 
-                    WHERE product_id = ?
-                """, (qty, item['name']))
-            
-            conn.commit()
-            conn.close()
-            
-            # Generate bill
-            total = self.get_cart_total()
-            bill = {
-                'items': self.cart.copy(),
-                'total': total,
-                'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            }
-            
-            # Clear cart
-            self.clear_cart()
-            
-            # Reload stocks
-            self.product_ids, self.db_embeddings, self.prices, self.stocks, \
-                self.color_hists, self.shape_feats, self.real_diameters, self.parent_ids = load_database()
-            self.parent_groups = self._build_parent_index()
-            
-            return True, bill
-        
-        except Exception as e:
-            return False, f"Error: {str(e)}"
+            with closing(sqlite3.connect(DB)) as db, db:
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("BEGIN IMMEDIATE")
+                customer = None
+                if customer_id is not None:
+                    if type(customer_id) is not int or not 0 < customer_id < 2**63:
+                        raise ValueError("Invalid customer")
+                    row = db.execute("SELECT id,name,phone FROM customers WHERE id=?", (customer_id,)).fetchone()
+                    if not row:
+                        raise ValueError("Customer not found. Select a customer again.")
+                    customer = dict(id=row[0], name=row[1], phone=row[2])
+                total = sum(round(item["price"] * 100) * item["quantity"] for item in self.cart)
+                bill_id, timestamp = db.execute(
+                    "INSERT INTO bills(customer_id,total_paise) VALUES(?,?) RETURNING id,created_at",
+                    (customer_id, total)
+                ).fetchone()
+                for item in self.cart:
+                    name, qty, price = item["name"], item["quantity"], item["price"]
+                    if qty < 1:
+                        raise ValueError("Invalid quantity")
+                    if item.get("manual"):
+                        if db.execute("SELECT 1 FROM products WHERE product_id=?", (name,)).fetchone():
+                            raise ValueError("Use the inventory price")
+                    elif not db.execute("""UPDATE products SET stock=stock-?
+                          WHERE product_id=? AND price=? AND stock>=?""", (qty,name,price,qty)).rowcount:
+                        raise ValueError("Stock or price changed. Check inventory and rescan")
+                    db.execute("""INSERT INTO sales(product_id,quantity,price_per_unit,total_amount,bill_id,sold_at)
+                                  VALUES(?,?,?,?,?,?)""",(name,qty,price,round(price*100)*qty/100,bill_id,timestamp))
+        except (sqlite3.Error, ValueError) as exc:
+            return False, str(exc)
+        bill = dict(id=bill_id, customer=customer, items=self.cart.copy(), total=total/100,
+                    timestamp=timestamp.replace(" ","T")+"Z")
+        self.clear_cart()
+        self.reload()
+        return True, bill
+
+    def reload(self):
+        (self.product_ids, self.db_embeddings, self.prices, self.stocks, self.color_hists,
+         self.shape_feats, self.real_diameters, self.parent_ids) = load_database()
+        self.parent_groups = self._build_parent_index()
+        self.booster.reset()
+        self.vote_buffer.clear()

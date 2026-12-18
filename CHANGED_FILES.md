@@ -1,0 +1,70 @@
+# Workspace changes
+
+Compared with upstream 2aa5af8. M means modified, D means removed, ?? means new. Local state excluded from Git includes .env, vision-cart-web/.env.local, .venv, weights, database/visioncart.db, node_modules and .next.
+
+~~~
+ M .gitignore
+ M Dockerfile
+ M customer_checkout_backend.py
+ M database/setup_db.py
+ M models/clip/clip_loader.py
+ M models/dinov2/dino_loader.py
+ M models/yolo/yolo_loader.py
+ M utils/accuracy_boost.py
+ M utils/embedding_fusion.py
+ M utils/load_database.py
+ M utils/register_product.py
+ M vision-cart-web/.vercelignore
+ M vision-cart-web/next.config.ts
+ M vision-cart-web/package-lock.json
+ M vision-cart-web/package.json
+ M vision-cart-web/src/app/admin/inventory/page.tsx
+ M vision-cart-web/src/app/admin/layout.tsx
+ M vision-cart-web/src/app/admin/page.tsx
+ M vision-cart-web/src/app/admin/registration/page.tsx
+ M vision-cart-web/src/app/admin/sales/page.tsx
+ D vision-cart-web/src/app/api/products/[id]/route.ts
+ D vision-cart-web/src/app/api/products/route.ts
+ D vision-cart-web/src/app/api/sales/route.ts
+ M vision-cart-web/src/app/billing/page.tsx
+ D vision-cart-web/src/app/favicon.ico
+ M vision-cart-web/src/app/globals.css
+ M vision-cart-web/src/app/layout.tsx
+ M vision-cart-web/src/app/login/page.tsx
+ M vision-cart-web/src/app/page.tsx
+ D vision-cart-web/src/app/template.tsx
+ D vision-cart-web/src/components/AnimatedBackground.tsx
+ D vision-cart-web/src/components/WormholeCanvas.tsx
+ D vision-cart-web/src/lib/db.ts
+ M web_api.py
+ M web_api_cloud.py
+?? .dockerignore
+?? .env.example
+?? .perfect-ui/log.json
+?? CHANGED_FILES.md
+?? DEPLOYMENT.md
+?? SETUP.md
+?? TEST_RESULTS.md
+?? VERSIONS.md
+?? benchmark.py
+?? catalog.py
+?? fetch_models.py
+?? plans/2026-12-18-store/brief.md
+?? plans/2026-12-18-store/dashboard.png
+?? plans/2026-12-18-store/mobile.png
+?? plans/2026-12-18-store/plan.md
+?? plans/2026-12-18-store/visual-direction.md
+?? render.yaml
+?? requirements-web.txt
+?? runtime_config.py
+?? start_store.py
+?? test_store.py
+?? vision-cart-web/next-run.cjs
+?? vision-cart-web/src/app/admin/customers/page.tsx
+?? vision-cart-web/src/app/icon.svg
+?? vision-cart-web/src/components/Customers.tsx
+?? vision-cart-web/src/components/ProductCamera.tsx
+?? vision-cart-web/src/components/StoreShell.tsx
+?? vision-cart-web/src/components/Ui.tsx
+?? vision-cart-web/src/lib/api.ts
+~~~

@@ -1,13 +1,14 @@
+import os
 import sqlite3
 import numpy as np
 
-def load_database(db_path="database/visioncart.db"):
+def load_database(db_path=None):
     """
     Load all products from DB.
     Returns: (product_ids, embeddings, prices, stocks, color_hists,
               shape_feats, real_diameters, parent_ids)
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path or os.path.join(os.getenv("DATA_DIR","database"),"visioncart.db"))
     cursor = conn.cursor()
 
     cursor.execute("""

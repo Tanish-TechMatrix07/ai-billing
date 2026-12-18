@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: vision-cart-api
+    runtime: docker
+    plan: 2c-4g
+    region: singapore
+    numInstances: 1
+    autoDeployTrigger: "off"
+    healthCheckPath: /ready
+    dockerfilePath: ./Dockerfile
+    disk:
+      name: visioncart
+      mountPath: /var/data
+      sizeGB: 5
+    envVars:
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: STAFF_PASSWORD
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: TORCH_THREADS
+        value: "2"

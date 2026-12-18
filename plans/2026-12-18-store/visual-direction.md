@@ -1,0 +1,1 @@
+Minimal retail workspace. White surfaces, slate text, light gray canvas, deep teal #00675e. Manrope headings and DM Sans labels with tabular figures. Native scrolling. User chose no decorative motion, hover and focus only. Custom line icons and two-color inventory illustrations.

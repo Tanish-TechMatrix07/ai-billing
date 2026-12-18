@@ -1,398 +1,394 @@
-"""
-VisionCart Cloud Backend - Hugging Face Spaces Compatible
-Camera removed - accepts frames from frontend
-"""
+"""Browser-camera API. One worker shares model weights across isolated sessions."""
 import asyncio
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, File, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-import json
-import threading
+import re
+import os
+import secrets
+import sqlite3
 import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Literal
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, UploadFile, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 import cv2
-import numpy as np
-from PIL import Image
-from io import BytesIO
+from catalog import check_profile, connect, decode, register
+from runtime_config import PROFILE, device
 
-# Import the existing ML logic
+check_profile()
+passwords = {r:os.environ[r.upper()+"_PASSWORD"] for r in ("admin","staff")}
+if min(map(len,passwords.values())) < 16 or len(set(passwords.values()))!=2:
+    raise RuntimeError("Set distinct admin and staff secrets of at least 16 characters")
 from customer_checkout_backend import CheckoutCounter
 
-app = FastAPI()
-
-# Global event loop reference
-_main_loop: asyncio.AbstractEventLoop = None
-
-@app.on_event("startup")
-async def on_startup():
-    global _main_loop
-    _main_loop = asyncio.get_event_loop()
-    print("✅ Cloud backend started - Camera-less mode")
-
-# CORS - Allow Vercel frontend
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Update with your Vercel URL in production
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Global state
-cart_state = {"items": [], "total": 0.0, "status": "Awaiting cargo..."}
-cart_state_lock = threading.Lock()
-
-# Initialize ML counter
-print("🤖 Initializing AI Checkout Counter...")
-counter = CheckoutCounter()
-print(f"✅ Loaded {len(counter.product_ids)} products")
-
-class ConnectionManager:
-    def __init__(self):
-        self.active_connections: list[WebSocket] = []
-
-    async def connect(self, websocket: WebSocket):
-        await websocket.accept()
-        self.active_connections.append(websocket)
-
-    def disconnect(self, websocket: WebSocket):
-        if websocket in self.active_connections:
-            self.active_connections.remove(websocket)
-
-    async def broadcast(self, message: dict):
-        for connection in self.active_connections[:]:  # Copy to avoid modification during iteration
-            try:
-                await connection.send_json(message)
-            except Exception as e:
-                print(f"WS error: {e}")
-                self.active_connections.remove(connection)
-
-manager = ConnectionManager()
-
-_detection_lock = threading.Lock()
-
-def run_detection_async(frame):
-    """Run AI detection in a separate thread"""
-    global cart_state
-    
-    if not _detection_lock.acquire(blocking=False):
-        return
-    
-    try:
-        detected, product, confidence, message = counter.detect_and_add_to_cart(frame)
-
-        with cart_state_lock:
-            cart_state["items"] = counter.cart.copy()
-            cart_state["total"] = counter.get_cart_total()
-            
-            if detected:
-                cart_state["status"] = f"✅ Added {product}!"
-            elif product:
-                cart_state["status"] = message
-            else:
-                cart_state["status"] = message if message else "Scanning..."
-
-        # Broadcast to all connected clients
-        try:
-            if _main_loop is not None and _main_loop.is_running():
-                asyncio.run_coroutine_threadsafe(
-                    manager.broadcast(cart_state), _main_loop)
-        except Exception as be:
-            print(f"[Broadcast] Error: {be}")
-            
-    except Exception as e:
-        print(f"⚠️ Detection error: {e}")
-        import traceback
-        traceback.print_exc()
-    finally:
-        _detection_lock.release()
+origins = os.getenv("ALLOWED_ORIGINS","http://localhost:3000,http://127.0.0.1:3000").split(",")
+if "*" in origins:
+    raise RuntimeError("Use exact origins")
+app = FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
+lock = asyncio.Lock()
 
 
-# ============================================
-# 🔥 NEW: Frame Upload Endpoint
-# ============================================
-@app.post("/api/detect_frame")
-async def detect_frame(file: UploadFile = File(...)):
-    """
-    Accept frame from frontend camera
-    Process with YOLO + CLIP/DINO
-    Return detection result
-    """
-    try:
-        # Read image bytes
-        image_bytes = await file.read()
-        
-        # Convert to OpenCV format
-        np_arr = np.frombuffer(image_bytes, np.uint8)
-        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-        
-        if frame is None:
-            return {"error": "Invalid image format"}
-        
-        # Run detection in background thread
-        threading.Thread(
-            target=run_detection_async,
-            args=(frame,),
-            daemon=True
-        ).start()
-        
-        return {"status": "processing"}
-        
-    except Exception as e:
-        print(f"❌ Frame processing error: {e}")
-        return {"error": str(e)}
+
+@dataclass
+class Session:
+    role: str
+    expires: float
+    counter: CheckoutCounter = field(default_factory=CheckoutCounter)
+    angles: list = field(default_factory=list)
+    product: str = ""
+    status: str = "Ready"
+
+    def state(self):
+        return dict(items=self.counter.cart,total=round(self.counter.get_cart_total(),2),status=self.status)
+
+
+sessions = {}
+limits = {}
+
+
+def allowed(key, maximum):
+    now = time.monotonic()
+    if key not in limits and len(limits)>=4096:
+        for k in list(limits):
+            if limits[k][-1]<now-60:
+                del limits[k]
+        if len(limits)>=4096:
+            return False
+    q = limits.setdefault(key,deque())
+    while q and q[0]<now-60:
+        q.popleft()
+    if len(q)>=maximum:
+        return False
+    q.append(now)
+    return True
+
+
+@app.middleware("http")
+async def protect(req: Request, call_next):
+    path = req.url.path
+    if req.headers.get("origin") not in [None,*origins]:
+        return JSONResponse({},403)
+    if path in ("/health","/ready"):
+        return await call_next(req)
+    login = path=="/api/login"
+    if not allowed((req.client.host,login),10 if login else 240):
+        return JSONResponse({"error":"Too many requests"},429)
+    if req.method in ("POST","PUT","PATCH"):
+        size = req.headers.get("content-length","")
+        if not size.isdecimal() or len(size)>8 or int(size)>(5_300_000 if path.endswith("_frame") else 4096) or "transfer-encoding" in req.headers:
+            return JSONResponse({"error":"Request too large or missing length"},413)
+    token = req.headers.get("authorization","").removeprefix("Bearer ")
+    if not login:
+        session = sessions.get(token)
+        if not session or session.expires<=time.monotonic():
+            return JSONResponse({},401)
+        staff_customer = req.method=="POST" and path in ("/api/customers","/api/customers/search")
+        if path not in ("/api/status","/api/detect_frame","/api/logout") and not staff_customer and session.role!="admin":
+            return JSONResponse({},403)
+        req.state.session = session
+        if path=="/api/logout":
+            sessions.pop(token,None)
+            return JSONResponse({})
+    response = await call_next(req)
+    response.headers["Cache-Control"]="no-store"
+    return response
+
+
+app.add_middleware(CORSMiddleware,allow_origins=origins,allow_methods=["GET","POST","PUT","DELETE"],
+                   allow_headers=["Authorization","Content-Type"])
 
 
 @app.get("/health")
-def health_check():
-    """Health check for Hugging Face Spaces"""
-    return {
-        "status": "healthy",
-        "products_loaded": len(counter.product_ids),
-        "cart_size": len(counter.cart)
-    }
+def health():
+    return {"status":"ok"}
+
+
+@app.get("/ready")
+def ready():
+    with connect() as db:
+        db.execute("SELECT 1 FROM products LIMIT 1")
+    return {"status":"ready","profile":PROFILE,"device":device}
+
+
+class Login(BaseModel):
+    role: Literal["staff","admin"]
+    password: str
+
+
+@app.post("/api/login")
+async def login(data: Login):
+    if not secrets.compare_digest(data.password.encode(),passwords[data.role].encode()):
+        raise HTTPException(401)
+    now = time.monotonic()
+    for key in list(sessions):
+        if sessions[key].expires <= now:
+            del sessions[key]
+    if len(sessions)>=32:
+        raise HTTPException(503)
+    token = secrets.token_urlsafe(32)
+    sessions[token] = Session(data.role,now+28800)
+    return {"token":token}
 
 
 @app.get("/api/status")
-def get_status():
-    """Get current system status"""
-    with cart_state_lock:
-        return {
-            "cart": cart_state,
-            "products_loaded": len(counter.product_ids),
-            "vote_buffer": counter.vote_buffer,
-            "last_detected": counter.last_detected_product,
-            "cooldown_remaining": max(0, counter.cooldown_seconds - (time.time() - counter.last_detection_time))
-        }
+async def status(req: Request):
+    return req.state.session.state()
+
+
+@app.get("/api/products")
+def products():
+    with connect() as db:
+        return [dict(r) for r in db.execute("SELECT id,product_id,price,stock,created_at FROM products")]
+
+
+@app.get("/api/sales")
+def sales():
+    with connect() as db:
+        return [dict(r) for r in db.execute("SELECT s.*, c.name customer_name FROM sales s LEFT JOIN bills b ON s.bill_id=b.id LEFT JOIN customers c ON c.id=b.customer_id ORDER BY s.id DESC LIMIT 100")]
+
+
+def reload_all():
+    for s in sessions.values():
+        s.counter.reload()
+
+
+class Edit(BaseModel):
+    price: float = Field(gt=0,le=10000000,multiple_of=0.01)
+    stock: int = Field(ge=0,le=1000000)
+
+
+@app.put("/api/products/{key}")
+async def edit(key:int, data:Edit):
+    async with lock:
+        with connect() as db:
+            if not db.execute("UPDATE products SET price=?,stock=? WHERE id=?",(data.price,data.stock,key)).rowcount:
+                raise HTTPException(404)
+        reload_all()
+    return {"success":True}
+
+
+@app.delete("/api/products/{key}")
+async def delete(key:int):
+    async with lock:
+        with connect() as db:
+            if not db.execute("DELETE FROM products WHERE id=?",(key,)).rowcount:
+                raise HTTPException(404)
+        reload_all()
+    return {"success":True}
+
+
+def read_image(file):
+    if file.content_type not in ("image/png","image/jpeg") or file.size>5242880:
+        raise HTTPException(415)
+    try:
+        return decode(file.file.read())
+    except ValueError as exc:
+        raise HTTPException(422,str(exc))
+
+
+@app.post("/api/register_frame")
+async def register_with_frame(req:Request,file:UploadFile,product_id:str=Query(min_length=1,max_length=100),
+                              price:float=Query(gt=0,le=10000000,multiple_of=0.01),
+                              stock:int=Query(ge=0,le=1000000),parent_id:str=Query("",max_length=80),
+                              require_coin:bool=False,is_cylindrical:bool=False,capture_step:int=Query(1,ge=1,le=3)):
+    s=req.state.session
+    product_id=product_id.strip()
+    if not product_id or not product_id.isprintable():
+        raise HTTPException(422)
+    async with lock:
+        try:
+            frame=await asyncio.to_thread(read_image,file)
+            features=await asyncio.to_thread(s.counter.features,frame)
+            if require_coin and not features[-1]:
+                raise ValueError("Place a reference coin beside the product")
+            if not is_cylindrical or capture_step==1:
+                s.angles=[]
+                s.product=product_id
+            if s.product!=product_id or len(s.angles)!=capture_step-1:
+                raise ValueError("Restart the angle sequence")
+            s.angles.append((cv2.imencode(".png",frame)[1].tobytes(),features))
+            if is_cylindrical and capture_step<3:
+                return {"status":"partial","message":"Rotate product for the next view"}
+            register(s.counter,product_id,price,stock,parent_id.strip(),s.angles)
+            s.angles=[]
+            reload_all()
+            return {"status":"success"}
+        except (ValueError,sqlite3.IntegrityError) as exc:
+            return JSONResponse({"error":str(exc)},409)
+
+
+@app.post("/api/detect_frame")
+async def detect_frame(req:Request,file:UploadFile):
+    s=req.state.session
+    if lock.locked():
+        raise HTTPException(429)
+    async with lock:
+        frame=await asyncio.to_thread(read_image,file)
+        _,_,_,s.status=await asyncio.to_thread(s.counter.detect_and_add_to_cart,frame)
+        return s.state()
+
+
+def action(s,msg):
+    c=s.counter
+    op=msg.get("action")
+    if op=="checkout":
+        if msg.get("items") != c.cart:
+            s.status="Cart changed. Review and confirm again"
+            return
+        ok,result=c.checkout(msg.get("customer_id"))
+        if ok:
+            reload_all()
+            s.status="Checkout complete"
+            return result
+        s.status=result
+    elif op=="clear":
+        c.clear_cart()
+        s.status="Cleared"
+    elif op=="remove_last":
+        c.remove_last_item()
+        s.status="Removed"
+    elif op in ("quantity","manual"):
+        name=str(msg.get("name","")).strip()
+        item=next((i for i in c.cart if i["name"]==name),None)
+        delta=1 if op=="manual" else msg.get("delta")
+        if not name or len(name)>100 or type(delta)!=int or delta not in (-1,1):
+            return
+        if item:
+            limit=10000 if item.get("manual") else (c.stocks[c.product_ids.index(name)] if name in c.product_ids else 0)
+            if 1<=item["quantity"]+delta<=limit:
+                item["quantity"]+=delta
+                s.status="Updated"
+            else:
+                s.status="Check available stock"
+        elif op=="manual" and len(c.cart)<200:
+            manual=name not in c.product_ids
+            price=msg.get("price") if manual else c.prices[c.product_ids.index(name)]
+            if type(price) not in (float,int) or not 0.01<=price<=10000000:
+                return
+            if not manual and c.stocks[c.product_ids.index(name)]<1:
+                s.status="Out of stock"
+                return
+            c.cart.append(dict(name=name,price=round(price,2),quantity=1,manual=manual,
+                               confidence=1,timestamp=time.strftime("%H:%M:%S")))
+            s.status="Added"
 
 
 @app.websocket("/ws/cart")
-async def websocket_endpoint(websocket: WebSocket):
-    await manager.connect(websocket)
+async def websocket_endpoint(ws:WebSocket):
+    if ws.headers.get("origin") not in origins or not allowed(("socket",ws.client.host),60):
+        return await ws.close()
+    await ws.accept()
     try:
-        # Send initial state
-        with cart_state_lock:
-            await websocket.send_json(cart_state)
-            
+        token=await asyncio.wait_for(ws.receive_text(),5)
+        s=sessions.get(token)
+        if not s or s.expires<=time.monotonic():
+            return await ws.close(1008)
+        await ws.send_json(s.state())
         while True:
-            data = await websocket.receive_text()
-            message = json.loads(data)
-            
-            if message.get("action") == "clear":
-                counter.clear_cart()
-                with cart_state_lock:
-                    cart_state["items"] = []
-                    cart_state["total"] = 0.0
-                    cart_state["status"] = "Cart cleared"
-                await manager.broadcast(cart_state)
-                
-            elif message.get("action") == "remove_last":
-                removed = counter.remove_last_item()
-                with cart_state_lock:
-                    cart_state["items"] = counter.cart.copy()
-                    cart_state["total"] = counter.get_cart_total()
-                    cart_state["status"] = f"Removed {removed['name'] if removed else 'none'}"
-                await manager.broadcast(cart_state)
-                
-            elif message.get("action") == "checkout":
-                success, result = counter.checkout()
-                with cart_state_lock:
-                    if success:
-                        cart_state["items"] = []
-                        cart_state["total"] = 0.0
-                        cart_state["status"] = "Checkout Complete!"
-                        cart_state["stock_updated"] = True
-                    else:
-                        cart_state["status"] = f"Checkout failed: {result}"
-                        cart_state["stock_updated"] = False
-                await manager.broadcast(cart_state)
-                with cart_state_lock:
-                    cart_state["stock_updated"] = False
-                
-    except WebSocketDisconnect:
-        manager.disconnect(websocket)
+            message=await ws.receive_json()
+            if sessions.get(token) is not s or s.expires<=time.monotonic() or not isinstance(message,dict) or not allowed(("action",token),120):
+                return await ws.close(1008)
+            async with lock:
+                bill=action(s,message)
+                await asyncio.wait_for(ws.send_json({**s.state(),"bill":bill}),3)
+    except (WebSocketDisconnect,TimeoutError,ValueError):
+        return
 
 
-# ============================================
-# Product Registration (with frame upload)
-# ============================================
-from pydantic import BaseModel
-from utils.validation import validate_detection
-from utils.register_product import register_product, is_duplicate, get_all_embeddings
-from models.clip import clip_loader
-from models.dinov2 import dino_loader
-from utils.clip_embedding import get_clip_embedding
-from utils.dino_embedding import get_dino_embedding
-from utils.embedding_fusion import fuse_embeddings
-from utils.segmentation_crop import apply_segmentation_mask, crop_to_mask, fallback_crop_no_yolo
-from utils.load_database import load_database
-from utils.color_layer import extract_color_histogram
-from utils.shape_layer import extract_shape_features
-from utils.coin_size_estimator import detect_coin, pixels_per_mm, estimate_product_real_diameter_mm
+class CustomerInput(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    phone: str = Field(min_length=1, max_length=32)
 
-partial_registrations = {}
 
-class RegisterRequest(BaseModel):
-    product_id: str
-    price: float
-    stock: int
-    is_cylindrical: bool = False
-    capture_step: int = 1
-    parent_id: str = ""
-    require_coin: bool = False
+class CustomerSearch(BaseModel):
+    term: str = Field(min_length=2, max_length=100)
 
-@app.post("/api/register_frame")
-async def register_with_frame(
-    file: UploadFile = File(...),
-    product_id: str = "",
-    price: float = 0.0,
-    stock: int = 0,
-    is_cylindrical: bool = False,
-    capture_step: int = 1,
-    parent_id: str = "",
-    require_coin: bool = False
-):
-    """
-    Register product from uploaded frame
-    """
-    global partial_registrations
-    
+
+def international_phone(value):
+    compact = re.sub(r"[ ()-]", "", value.strip())
+    if re.fullmatch(r"[0-9]{10}", compact):
+        compact = "91" + compact
+    if not re.fullmatch(r"\+?[1-9][0-9]{7,14}", compact):
+        raise HTTPException(422, "Use a 10-digit Indian number or an international number with country code.")
+    return compact.lstrip("+")
+
+
+@app.post("/api/customers", status_code=201)
+def create_customer(data: CustomerInput):
+    name = " ".join(data.name.split())
+    if not name or not name.isprintable():
+        raise HTTPException(422, "Enter a customer name.")
+    phone = international_phone(data.phone)
     try:
-        # Read and decode image
-        image_bytes = await file.read()
-        np_arr = np.frombuffer(image_bytes, np.uint8)
-        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-        
-        if frame is None:
-            return {"error": "Invalid image"}
-        
-        # Coin detection check
-        coin = detect_coin(frame)
-        if require_coin and coin is None:
-            return {"error": "⚠️ Coin not detected. Place ₹1 coin in corner."}
-            
-        # YOLO detection
-        results = counter.yolo_model(frame, conf=0.10, verbose=False)
-
-        SKIP_CLASSES = {0}  # Skip person
-        best_idx = None
-        best_area = -1
-        
-        if results[0].masks is not None:
-            boxes = results[0].boxes
-            for i in range(len(results[0].masks)):
-                cls = int(boxes.cls[i]) if boxes is not None else -1
-                if cls in SKIP_CLASSES:
-                    continue
-                m = results[0].masks.data[i].cpu().numpy()
-                area = m.sum()
-                if area > best_area:
-                    best_area = area
-                    best_idx = i
-
-        if best_idx is not None:
-            mask = results[0].masks.data[best_idx].cpu().numpy()
-            mask = cv2.resize(mask, (frame.shape[1], frame.shape[0]))
-            clean_img, binary_mask = apply_segmentation_mask(frame, mask)
-            final_crop = crop_to_mask(clean_img, mask)
-        else:
-            final_crop, binary_mask = fallback_crop_no_yolo(frame)
-            if final_crop is None or final_crop.size == 0:
-                return {"error": "⚠️ No product detected"}
-
-        if final_crop is None or final_crop.size == 0:
-            return {"error": "Invalid segmentation"}
-            
-        if best_idx is not None:
-            is_valid, reason = validate_detection(results, frame, final_crop, binary_mask)
-            if not is_valid:
-                return {"error": f"Invalid detection: {reason}"}
-            
-        # Generate embeddings
-        pil_crop = Image.fromarray(cv2.cvtColor(final_crop, cv2.COLOR_BGR2RGB))
-        clip_emb = get_clip_embedding(pil_crop, clip_loader.model, clip_loader.preprocess, counter.device)
-        dino_tensor = counter.dino_transform(pil_crop).unsqueeze(0)
-        dino_emb = get_dino_embedding(dino_tensor, dino_loader.dino, counter.device)
-        current_embedding = fuse_embeddings(clip_emb, dino_emb, alpha=0.6)
-        
-        # Handle cylindrical products (3 angles)
-        if is_cylindrical:
-            if capture_step == 1 or product_id not in partial_registrations:
-                partial_registrations[product_id] = {"embeddings": [], "image": final_crop}
-
-            partial_registrations[product_id]["embeddings"].append(current_embedding)
-
-            if capture_step < 3:
-                return {
-                    "status": "partial",
-                    "message": f"Captured side {capture_step}/3. Rotate object.",
-                    "step": capture_step
-                }
-            else:
-                embeddings = partial_registrations[product_id]["embeddings"]
-                avg_emb = np.mean(embeddings, axis=0)
-                final_embedding = avg_emb / np.linalg.norm(avg_emb)
-                final_crop_for_save = partial_registrations[product_id]["image"]
-                del partial_registrations[product_id]
-        else:
-            final_embedding = current_embedding
-            final_crop_for_save = final_crop
-
-        # Extract features
-        color_hist = extract_color_histogram(final_crop_for_save)
-        shape_feat = extract_shape_features(final_crop_for_save, binary_mask)
-
-        # Size measurement
-        real_diameter_mm = 0.0
-        if coin is not None:
-            ppm = pixels_per_mm(coin[2])
-            real_diameter_mm = estimate_product_real_diameter_mm(binary_mask, ppm)
-            print(f"📏 Product size: {real_diameter_mm:.1f}mm")
-
-        parent_id_clean = parent_id.strip() if parent_id else None
-
-        # Duplicate check
-        existing_ids, existing_embeddings = get_all_embeddings()
-        if len(existing_embeddings) > 0 and is_duplicate(
-            final_embedding.reshape(1, -1), existing_embeddings,
-            threshold=0.95, existing_ids=existing_ids, parent_id=parent_id_clean
-        ):
-            return {"error": "DUPLICATE: Product already exists"}
-
-        # Register
-        success, message = register_product(
-            product_id, price, stock, final_embedding,
-            color_hist=color_hist, shape_feat=shape_feat,
-            real_diameter_mm=real_diameter_mm, parent_id=parent_id_clean
-        )
-
-        if success:
-            image_path = f"data/registered_products/{product_id}.jpg"
-            cv2.imwrite(image_path, final_crop_for_save)
-            
-            # Reload database
-            counter.product_ids, counter.db_embeddings, counter.prices, counter.stocks, \
-                counter.color_hists, counter.shape_feats, counter.real_diameters, counter.parent_ids = load_database()
-            counter.booster.reset()
-            
-            size_info = f" | Size: {real_diameter_mm:.1f}mm" if real_diameter_mm > 0 else ""
-            return {"status": "success", "message": message + size_info}
-        else:
-            return {"error": message}
-            
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return {"error": f"Error: {str(e)}"}
+        with connect() as db:
+            return dict(db.execute(
+                "INSERT INTO customers(name,phone) VALUES(?,?) RETURNING id,name,phone",
+                (name, phone)
+            ).fetchone())
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "This number is already saved. Search for it to select the customer.")
 
 
-@app.post("/api/reload_database")
-def reload_database_endpoint():
-    """Reload database after inventory changes"""
-    counter.product_ids, counter.db_embeddings, counter.prices, counter.stocks, \
-        counter.color_hists, counter.shape_feats, counter.real_diameters, counter.parent_ids = load_database()
-    counter.booster.reset()
-    return {"status": "ok", "products": len(counter.product_ids)}
+@app.post("/api/customers/search")
+def find_customers(data: CustomerSearch):
+    term = data.term.strip()
+    if len(term) < 2:
+        return []
+    digits = re.sub(r"[^0-9]", "", term)
+    with connect() as db:
+        return [dict(row) for row in db.execute("""
+            SELECT id,name,phone FROM customers
+            WHERE instr(lower(name),lower(?)) OR (length(?) >= 2 AND instr(phone,?))
+            ORDER BY name COLLATE NOCASE LIMIT 10
+        """, (term, digits, digits))]
 
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=7860)  # Hugging Face Spaces default port
+@app.get("/api/customers")
+def customers():
+    with connect() as db:
+        return [dict(row) for row in db.execute("""
+            SELECT c.id,c.name,c.phone,COUNT(b.id) bill_count,
+                COALESCE(SUM(b.total_paise),0)/100.0 total,MAX(b.created_at) last_bill
+            FROM customers c LEFT JOIN bills b ON b.customer_id=c.id
+            GROUP BY c.id ORDER BY c.id DESC
+        """)]
+
+
+@app.get("/api/customers/{customer_id}/bills")
+def customer_bills(customer_id: int):
+    with connect() as db:
+        return [dict(row) for row in db.execute("""
+            SELECT b.id,b.created_at,b.total_paise/100.0 total,SUM(s.quantity) units
+            FROM bills b JOIN sales s ON s.bill_id=b.id
+            WHERE b.customer_id=? GROUP BY b.id ORDER BY b.id DESC
+        """, (customer_id,))]
+
+
+@app.get("/api/bills/{bill_id}")
+def get_bill(bill_id: int):
+    with connect() as db:
+        row = db.execute("""
+            SELECT b.*,c.name,c.phone FROM bills b
+            LEFT JOIN customers c ON c.id=b.customer_id WHERE b.id=?
+        """, (bill_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Bill not found")
+        items = [dict(item) for item in db.execute("""
+            SELECT product_id name, quantity, price_per_unit price
+            FROM sales WHERE bill_id=? ORDER BY id
+        """, (bill_id,))]
+        customer = None
+        if row["customer_id"]:
+            customer = dict(id=row["customer_id"],name=row["name"],phone=row["phone"])
+        return dict(id=row["id"],customer=customer,items=items,total=row["total_paise"]/100,
+                    timestamp=row["created_at"].replace(" ","T")+"Z")
+
+
+@app.get("/api/customers/{customer_id}")
+def get_customer(customer_id: int):
+    with connect() as db:
+        customer = db.execute("SELECT id,name,phone FROM customers WHERE id=?", (customer_id,)).fetchone()
+        if customer is None:
+            raise HTTPException(404, "Customer not found")
+        return dict(customer)

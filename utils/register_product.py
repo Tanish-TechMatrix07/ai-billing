@@ -1,6 +1,6 @@
 import numpy as np
 import sqlite3
-from sklearn.metrics.pairwise import cosine_similarity
+from utils.embedding_fusion import cosine_similarity
 
 
 def is_duplicate(new_embedding, existing_embeddings, threshold=0.95,

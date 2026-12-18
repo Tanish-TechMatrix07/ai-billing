@@ -1,0 +1,3 @@
+# VisionCart store dashboard
+
+Store owners need to see stock, register products and review sales. Staff need a clear scanner and an accurate bill. Keep existing routes, roles and data. Replace the low-contrast navigation, space imagery, effects, floating tiles and empty background. This is an operational app, so the review focuses on readability, empty states and task completion. Marketing conversion patterns do not apply.

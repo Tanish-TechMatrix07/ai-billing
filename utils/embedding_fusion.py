@@ -1,5 +1,11 @@
 import numpy as np
-from sklearn.metrics.pairwise import cosine_similarity
+
+def cosine_similarity(a, b):
+    def normalize(x):
+        x = np.atleast_2d(x)
+        return x / np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
+    return normalize(a) @ normalize(b).T
+
 
 def fuse_embeddings(clip_emb, dino_emb, alpha=0.6):
     """

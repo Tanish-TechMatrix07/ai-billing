@@ -1,6 +1,4 @@
+from runtime_config import YOLO_PATH
 from ultralytics import YOLO
 
-# Load segmentation model (highest accuracy)
-model = YOLO("yolo11x-seg.pt")
-
-print("YOLO11x-seg loaded successfully")
+model = YOLO(YOLO_PATH)

@@ -1,0 +1,47 @@
+name: visioncart
+services:
+  api:
+    build:
+      context: .
+      args:
+        PROFILE: lite
+    restart: unless-stopped
+    env_file: ./private.env
+    environment:
+      ALLOWED_ORIGINS: https://${PUBLIC_IP:?Set PUBLIC_IP}
+      TORCH_THREADS: "2"
+      DATA_DIR: /var/data/store
+    volumes:
+      - store:/var/data
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:10000/ready',timeout=5)"]
+      interval: 20s
+      timeout: 8s
+      retries: 6
+      start_period: 180s
+  web:
+    build:
+      context: ./vision-cart-web
+      args:
+        API_URL: https://${PUBLIC_IP:?Set PUBLIC_IP}
+    restart: unless-stopped
+  gateway:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    ports:
+      - "0.0.0.0:80:80"
+      - "0.0.0.0:443:443"
+    volumes:
+      - ./nginx:/etc/nginx/conf.d:ro
+      - certificates:/etc/letsencrypt:ro
+      - challenges:/var/www/acme:ro
+  certbot:
+    image: certbot/certbot:latest
+    profiles: [tools]
+    volumes:
+      - certificates:/etc/letsencrypt
+      - challenges:/var/www/acme
+volumes:
+  store:
+  challenges:
+  certificates:

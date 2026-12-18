@@ -1,0 +1,11 @@
+[Unit]
+Description=Renew VisionCart IP certificate and reload Nginx
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/visioncart
+ExecStart=/usr/bin/docker compose run --rm --no-deps certbot renew --quiet
+ExecStart=/usr/bin/docker compose exec -T gateway nginx -t
+ExecStart=/usr/bin/docker compose exec -T gateway nginx -s reload
